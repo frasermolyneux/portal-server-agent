@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 
 namespace XtremeIdiots.Portal.Server.Agent.App.Agents;
 
-internal enum PluginCredentialRotationResult { Pending, Complete }
+internal enum PluginCredentialRotationResult { Pending, Complete, InvalidRequest }
 
 internal sealed class PluginCredentialCandidate(string key, Guid rotationId)
 {
@@ -20,7 +20,7 @@ internal interface ICoD4xPluginCredentialRotation
         Guid serverId, string operationId, string targetVersion,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> verifyReceipt,
-        CancellationToken ct);
+        CancellationToken ct, string? startValidationError = null);
 }
 
 internal sealed class CoD4xPluginCredentialRotation(
@@ -36,11 +36,16 @@ internal sealed class CoD4xPluginCredentialRotation(
         Guid serverId, string operationId, string targetVersion,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> verifyReceipt,
-        CancellationToken ct)
+        CancellationToken ct, string? startValidationError = null)
     {
         if (!Enabled || string.IsNullOrWhiteSpace(operationId) || string.IsNullOrWhiteSpace(targetVersion))
         {
             throw new InvalidOperationException("Credential rotation requires enabled management and an explicit operation.");
+        }
+
+        if (startValidationError is not null && !await journal.ExistsAsync(serverId, ct).ConfigureAwait(false))
+        {
+            return PluginCredentialRotationResult.InvalidRequest;
         }
 
         await using var lease = await journal.TryAcquireAsync(serverId, ct).ConfigureAwait(false);
@@ -61,6 +66,10 @@ internal sealed class CoD4xPluginCredentialRotation(
             if (state.OperationId is not null && state.Phase != CredentialRotationPhase.Complete)
             {
                 throw new PluginCredentialConflictException("A previous credential rotation remains incomplete; recover that operation first.");
+            }
+            if (startValidationError is not null)
+            {
+                return PluginCredentialRotationResult.InvalidRequest;
             }
             state = new PluginCredentialState
             {

@@ -605,6 +605,8 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             return ActionResult.Failure(rolloutError);
         }
 
+        var startValidationError = TryResolvePluginArtifact(settings, request, out _, out _, out _, out var artifactError)
+            ? null : artifactError;
         ActionResult? installed = null;
         string? pendingError = null;
         try
@@ -637,8 +639,12 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                         return pendingError = BuildApiFailureMessage("portalpluginhealth", response);
                     }
                     return pendingError = ValidateCredentialReceipt(response.Result?.Data, targetVersion, context, candidate.RotationId, candidate.Key);
-                }, ct).ConfigureAwait(false);
+                }, ct, startValidationError).ConfigureAwait(false);
 
+            if (result == PluginCredentialRotationResult.InvalidRequest)
+            {
+                return ActionResult.Failure(startValidationError ?? "Invalid plugin artifact request.");
+            }
             return result == PluginCredentialRotationResult.Complete
                 ? ActionResult.Success(targetVersion, healthStatus: "healthy", reportedVersion: targetVersion,
                     rolloutStage: rolloutDecision.Stage, rolloutGatePassed: rolloutDecision.GatePassed)
@@ -749,9 +755,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 targetVersion);
         }
 
-        await TryBestEffortUnloadAsync(context, coD4xRconApi, ct).ConfigureAwait(false);
-
-        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, settings, request, targetVersion, credential, ct).ConfigureAwait(false);
+        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, coD4xRconApi, settings, request, targetVersion, credential, ct).ConfigureAwait(false);
         if (!uploadResult.IsSuccess)
         {
             uploadResult.RolloutStage = rolloutDecision.Stage;
@@ -829,9 +833,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 rolloutGatePassed: false);
         }
 
-        await TryBestEffortUnloadAsync(context, coD4xRconApi, ct).ConfigureAwait(false);
-
-        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, settings, request, rollbackVersion, credential, ct).ConfigureAwait(false);
+        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, coD4xRconApi, settings, request, rollbackVersion, credential, ct).ConfigureAwait(false);
         if (!uploadResult.IsSuccess)
         {
             uploadResult.RolloutStage = rolloutDecision.Stage;
@@ -1159,15 +1161,17 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
     private async Task<ActionResult> UploadPluginAssetsAsync(
         IRepositoryApiClient repositoryApiClient,
         ServerContext context,
+        ICoD4xRconApi coD4xRconApi,
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginOperationRequest request,
         string version,
         PluginCredentialCandidate? credential,
         CancellationToken ct)
     {
-        if (!TryResolveArtifactPath(request, out var artifactPath, out var artifactPathError))
+        if (!TryResolvePluginArtifact(settings, request, out var artifactPath, out var rootDirectory, out var extension, out var artifactError))
         {
-            return ActionResult.Failure(artifactPathError);
+            _logger.LogWarning("[{Title}] Invalid plugin artifact request: {Error}", context.Title, artifactError);
+            return ActionResult.Failure(artifactError);
         }
 
         if (!File.Exists(artifactPath))
@@ -1175,6 +1179,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             var stageResult = await TryStageArtifactFromBlobAsync(request, artifactPath, ct).ConfigureAwait(false);
             if (!stageResult.IsSuccess)
             {
+                _logger.LogWarning("[{Title}] Plugin artifact staging did not complete: {Error}", context.Title, stageResult.ErrorMessage);
                 return ActionResult.Failure($"Plugin artifact path '{artifactPath}' does not exist. {stageResult.ErrorMessage}");
             }
 
@@ -1182,16 +1187,6 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             {
                 return ActionResult.Failure($"Plugin artifact path '{artifactPath}' does not exist after staging attempt.");
             }
-        }
-
-        if (!TryNormalizePluginRootDirectory(settings.PluginRootDirectory, out var rootDirectory, out var rootDirectoryError))
-        {
-            return ActionResult.Failure(rootDirectoryError);
-        }
-
-        if (!TryResolvePluginBinaryExtension(artifactPath, out var extension, out var extensionError))
-        {
-            return ActionResult.Failure(extensionError);
         }
 
         var portalPluginHealthRuntimeConfig = await ResolvePortalPluginHealthCommandRuntimeConfigAsync(
@@ -1225,6 +1220,8 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         var remotePluginPath = BuildRemotePluginPath(rootDirectory, extension);
         var remoteConfigPath = BuildRemotePluginConfigPath(rootDirectory);
         var runtimeConfigPayload = JsonSerializer.Serialize(runtimeConfig, JsonOptions);
+
+        await TryBestEffortUnloadAsync(context, coD4xRconApi, ct).ConfigureAwait(false);
 
         try
         {
@@ -2217,6 +2214,30 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             return true;
         }
 
+        return true;
+    }
+
+    private static bool TryResolvePluginArtifact(
+        Cod4xPluginSettingsDocument settings,
+        Cod4xPluginOperationRequest request,
+        out string artifactPath,
+        out string rootDirectory,
+        out string extension,
+        out string error)
+    {
+        rootDirectory = string.Empty;
+        extension = string.Empty;
+        if (!TryResolveArtifactPath(request, out artifactPath, out error) ||
+            !TryNormalizePluginRootDirectory(settings.PluginRootDirectory, out rootDirectory, out error) ||
+            !TryResolvePluginBinaryExtension(artifactPath, out extension, out error))
+        {
+            return false;
+        }
+        if (!File.Exists(artifactPath) && !TryResolveArtifactBlobReference(request, artifactPath, out _, out error))
+        {
+            error = $"Plugin artifact path '{artifactPath}' does not exist. {error}";
+            return false;
+        }
         return true;
     }
 

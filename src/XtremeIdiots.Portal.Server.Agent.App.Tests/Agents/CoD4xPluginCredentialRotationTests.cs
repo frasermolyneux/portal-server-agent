@@ -10,6 +10,63 @@ namespace XtremeIdiots.Portal.Server.Agent.App.Tests.Agents;
 
 public class CoD4xPluginCredentialRotationTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Rotation_InvalidNewRequestDoesNotStartOrChangeExistingCredentials(bool previouslyManaged)
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = previouslyManaged };
+        var journal = previouslyManaged ? CreateActiveJournal(serverId, api) : new Journal(serverId);
+        var initialState = journal.State;
+        var service = Create(journal, api);
+
+        var result = await service.ExecuteAsync(serverId, "new", "v0.5.1",
+            (_, _) => throw new InvalidOperationException("Must not install."),
+            (_, _) => throw new InvalidOperationException("Must not verify."),
+            CancellationToken.None, "Operation request is missing artifactPath.");
+
+        Assert.Equal(PluginCredentialRotationResult.InvalidRequest, result);
+        Assert.Equal(initialState, journal.State);
+        Assert.Equal(previouslyManaged ? 1 : 0, journal.Acquires);
+        Assert.Equal(0, api.Creates);
+        Assert.Equal(0, api.Writes);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        Assert.Equal("original-secondary", api.Keys.Get(PluginCredentialSlot.Secondary));
+    }
+
+    [Fact]
+    public async Task Rotation_ExistingOperationCanRecoverAfterArtifactValidationFails()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        string? artifactError = null;
+        var proof = false;
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult(artifactError),
+            (_, _) => Task.FromResult(proof ? null : "No proof."),
+            CancellationToken.None, artifactError);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.Installing);
+        var candidate = api.Keys.Get(PluginCredentialSlot.Secondary);
+        artifactError = "Operation request is missing artifactPath.";
+
+        Assert.Equal(PluginCredentialRotationResult.Pending, await Tick());
+        Assert.Equal(CredentialRotationPhase.Installing, journal.State.Phase);
+        Assert.Contains("old credential remains valid", journal.State.LastError);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+
+        artifactError = null;
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.WaitingReceipt);
+        artifactError = "Operation request is missing artifactPath.";
+        proof = true;
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.Complete);
+
+        Assert.Equal(candidate, api.Keys.Get(PluginCredentialSlot.Secondary));
+        Assert.Equal(2, api.Writes);
+    }
+
     [Fact]
     public async Task Rotation_KeepsOldKeyUntilProofAndSameVersionNewOperationRotatesAgain()
     {
@@ -378,8 +435,13 @@ public class CoD4xPluginCredentialRotationTests
         public PluginCredentialState State { get; set; } = new() { ServerId = serverId };
         public CancellationToken Token { get; set; }
         public Action<PluginCredentialState>? AfterWrite { get; set; }
+        public int Acquires { get; private set; }
         public Task<bool> ExistsAsync(Guid _, CancellationToken ct) => Task.FromResult(State.OperationId is not null);
-        public Task<IPluginCredentialJournalLease?> TryAcquireAsync(Guid _, CancellationToken ct) => Task.FromResult<IPluginCredentialJournalLease?>(this);
+        public Task<IPluginCredentialJournalLease?> TryAcquireAsync(Guid _, CancellationToken ct)
+        {
+            Acquires++;
+            return Task.FromResult<IPluginCredentialJournalLease?>(this);
+        }
         public Task<PluginCredentialSnapshot> ReadAsync()
         {
             Token.ThrowIfCancellationRequested();

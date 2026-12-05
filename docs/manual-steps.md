@@ -112,6 +112,12 @@ polling does not rotate credentials. Targets below 0.5
 are rejected before APIM or game-server mutation. Publishing an Agent or plugin
 release does not itself queue a game-server installation.
 
+New operations validate the artifact path, extension, plugin root and any
+required blob-source metadata before starting rotation. Artifact staging and
+runtime-config validation finish before the current plugin is unloaded.
+Transient staging failures leave an existing rotation pending for retry with
+the same staged credential.
+
 The old dedicated key remains valid until the currently loaded plugin reports
 a v2 receipt for its own accepted ingest request, with the expected server,
 subscription, rotation ID and nonce. The Agent independently verifies the
