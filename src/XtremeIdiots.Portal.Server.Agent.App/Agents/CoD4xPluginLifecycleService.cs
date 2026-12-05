@@ -199,18 +199,26 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         try
         {
+            var rotation = scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>();
+            var operationAlreadyRunning = rotation?.Enabled == true &&
+                settings.RuntimeState is { } existingRuntime &&
+                existingRuntime.LastOperationId == request.OperationId &&
+                existingRuntime.LastOperationStatus is Cod4xPluginOperationStatus.Running or Cod4xPluginOperationStatus.RollbackStarted;
             settings.OperationRequest = request;
             settings.RuntimeState ??= new Cod4xPluginRuntimeState();
-            settings.RuntimeState.LastOperationId = request.OperationId;
-            settings.RuntimeState.LastOperationStatus = request.Action == Cod4xPluginOperationAction.Rollback
-                ? Cod4xPluginOperationStatus.RollbackStarted
-                : Cod4xPluginOperationStatus.Running;
-            settings.RuntimeState.LastOperationUtc = DateTimeOffset.UtcNow;
-            settings.RuntimeState.LastError = null;
-
-            if (!await TryPersistSettingsAsync(repositoryApiClient, context.ServerId, settings, ct).ConfigureAwait(false))
+            if (!operationAlreadyRunning)
             {
-                return;
+                settings.RuntimeState.LastOperationId = request.OperationId;
+                settings.RuntimeState.LastOperationStatus = request.Action == Cod4xPluginOperationAction.Rollback
+                    ? Cod4xPluginOperationStatus.RollbackStarted
+                    : Cod4xPluginOperationStatus.Running;
+                settings.RuntimeState.LastOperationUtc = DateTimeOffset.UtcNow;
+                settings.RuntimeState.LastError = null;
+
+                if (!await TryPersistSettingsAsync(repositoryApiClient, context.ServerId, settings, ct).ConfigureAwait(false))
+                {
+                    return;
+                }
             }
 
             ActionResult actionResult;
@@ -223,7 +231,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                         settings,
                         settings.RuntimeState,
                         request,
-                        scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>(),
+                        rotation,
                         ct)
                     .ConfigureAwait(false);
             }
@@ -240,8 +248,6 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
             if (actionResult.IsPending)
             {
-                settings.RuntimeState.LastError = Truncate(actionResult.ErrorMessage, Cod4xPluginSettingsConstants.MaxLastErrorLength);
-                await PersistCredentialPresentationAsync(repositoryApiClient, context.ServerId, settings, request.OperationId, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -255,7 +261,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 ApplyOperationTelemetry(settings, request, settings.RuntimeState, actionResult, settings.RuntimeState.LastOperationStatus);
                 settings.OperationRequest = null;
 
-                if (scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>()?.Enabled == true)
+                if (rotation?.Enabled == true)
                 {
                     await PersistCredentialPresentationAsync(repositoryApiClient, context.ServerId, settings, request.OperationId, ct).ConfigureAwait(false);
                 }
@@ -270,7 +276,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             ApplyOperationTelemetry(settings, request, settings.RuntimeState, actionResult, settings.RuntimeState.LastOperationStatus);
             settings.OperationRequest = null;
 
-            if (scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>()?.Enabled == true)
+            if (rotation?.Enabled == true)
             {
                 await PersistCredentialPresentationAsync(repositoryApiClient, context.ServerId, settings, request.OperationId, ct).ConfigureAwait(false);
             }

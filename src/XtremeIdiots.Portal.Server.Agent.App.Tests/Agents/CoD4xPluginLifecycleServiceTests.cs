@@ -3236,6 +3236,78 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         Assert.True(persisted.RuntimeState.ExtensionData["healthReport"].GetProperty("RolloutGatePassed").GetBoolean());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_RepeatedPendingTicksWriteRunningOnceAndMergeTerminalState(bool fail)
+    {
+        var current = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = "/initial",
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.4.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "pending-install",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        };
+        _mockGameServerConfigurationsApi.Setup(x => x.GetConfigurations(_serverId, It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromResult(BuildConfigurationsResult(current)));
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => current = DeserializeSettings(dto.Configuration))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(PluginCredentialRotationResult.Pending);
+        var service = CreateService(rotation: rotation.Object);
+
+        await service.ExecuteAsync(CreateContext());
+        var startedAt = current.RuntimeState!.LastOperationUtc;
+        current.PluginRootDirectory = "/operator-edit";
+        current.ExtensionData = new Dictionary<string, JsonElement> { ["operatorSetting"] = ToJsonElement("keep") };
+        await service.ExecuteAsync(CreateContext());
+        await service.ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal(startedAt, current.RuntimeState.LastOperationUtc);
+        Assert.Equal(Cod4xPluginOperationStatus.Running, current.RuntimeState.LastOperationStatus);
+
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                current.OperationRequest = new Cod4xPluginOperationRequest
+                {
+                    OperationId = "new-request",
+                    Action = Cod4xPluginOperationAction.Install,
+                    TargetVersion = "v0.5.2"
+                };
+                return fail
+                    ? Task.FromException<PluginCredentialRotationResult>(new PluginCredentialConflictException("Observed credential conflict."))
+                    : Task.FromResult(PluginCredentialRotationResult.Complete);
+            });
+        await service.ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        Assert.Equal("/operator-edit", current.PluginRootDirectory);
+        Assert.Equal("keep", current.ExtensionData!["operatorSetting"].GetString());
+        Assert.Equal("new-request", current.OperationRequest?.OperationId);
+        Assert.Equal(fail ? Cod4xPluginOperationStatus.Failed : Cod4xPluginOperationStatus.Succeeded, current.RuntimeState!.LastOperationStatus);
+        if (fail)
+        {
+            Assert.Equal("Observed credential conflict.", current.RuntimeState.LastError);
+        }
+    }
+
     [Fact]
     public async Task ExecuteAsync_InstallWithUnverifiedRulesHealth_DoesNotReportSuccess()
     {

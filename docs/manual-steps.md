@@ -120,6 +120,14 @@ is not gateway-exclusive attestation. No synthetic Agent ingest probe is used.
 An install can remain Running while waiting for real accepted traffic; initial
 migration never revokes the shared legacy credential.
 
+Running is recorded once; pending ticks do not repeatedly upsert the Repository
+document. Pending phase/error details remain in the journal and operational
+telemetry, so the UI's pending timestamp/reason is not continuously refreshed.
+Terminal updates re-read and merge the latest settings, but the existing
+unversioned whole-document API still permits a concurrent edit after that read
+to be overwritten. This mitigation removes the new hot-loop write exposure;
+it does not claim atomic terminal updates or eliminate the pre-existing race.
+
 Agent-owned runtime/health/rollout presentation updates do not restart the
 server agent. Operator configuration and operation-request changes still do.
 A confirmed unloaded plugin during a pending rotation is restored with the
