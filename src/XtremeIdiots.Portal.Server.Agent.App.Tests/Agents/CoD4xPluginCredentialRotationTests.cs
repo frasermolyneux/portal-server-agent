@@ -181,6 +181,57 @@ public class CoD4xPluginCredentialRotationTests
     }
 
     [Fact]
+    public async Task Rotation_StaleStagingETagRetriesWithoutChangingActiveKey()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true, ConflictNextWrite = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>("No proof."), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.StagePrepared &&
+            journal.State.CandidateKeySha256 is not null);
+        var firstFingerprint = journal.State.CandidateKeySha256;
+
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.WaitingReceipt);
+
+        Assert.NotEqual(firstFingerprint, journal.State.CandidateKeySha256);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        Assert.Equal(api.Keys.Fingerprint(PluginCredentialSlot.Secondary), journal.State.CandidateKeySha256);
+        Assert.Equal(1, api.Writes);
+    }
+
+    [Fact]
+    public async Task Rotation_LeaseLossAfterJournalingCandidatePreventsStagePatch()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        using var leaseLost = new CancellationTokenSource();
+        journal.Token = leaseLost.Token;
+        journal.AfterWrite = state =>
+        {
+            if (state.Phase == CredentialRotationPhase.StagePrepared && state.CandidateKeySha256 is not null)
+            {
+                leaseLost.Cancel();
+            }
+        };
+        var attemptedPatch = false;
+        api.BeforeWrite = (_, _) => attemptedPatch = true;
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>("No proof."), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.StagePrepared);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(Tick);
+
+        Assert.NotNull(journal.State.CandidateKeySha256);
+        Assert.False(attemptedPatch);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        Assert.Equal("original-secondary", api.Keys.Get(PluginCredentialSlot.Secondary));
+    }
+
+    [Fact]
     public async Task Rotation_LostRetirementResponseRecoversWithoutRevokingCandidate()
     {
         var serverId = Guid.NewGuid();
@@ -325,15 +376,22 @@ public class CoD4xPluginCredentialRotationTests
     {
         private int _version;
         public PluginCredentialState State { get; set; } = new() { ServerId = serverId };
-        public CancellationToken Token => CancellationToken.None;
+        public CancellationToken Token { get; set; }
+        public Action<PluginCredentialState>? AfterWrite { get; set; }
         public Task<bool> ExistsAsync(Guid _, CancellationToken ct) => Task.FromResult(State.OperationId is not null);
         public Task<IPluginCredentialJournalLease?> TryAcquireAsync(Guid _, CancellationToken ct) => Task.FromResult<IPluginCredentialJournalLease?>(this);
-        public Task<PluginCredentialSnapshot> ReadAsync() => Task.FromResult(new PluginCredentialSnapshot(State, new ETag(_version.ToString())));
+        public Task<PluginCredentialSnapshot> ReadAsync()
+        {
+            Token.ThrowIfCancellationRequested();
+            return Task.FromResult(new PluginCredentialSnapshot(State, new ETag(_version.ToString())));
+        }
         public Task WriteAsync(PluginCredentialState state, ETag expectedETag)
         {
+            Token.ThrowIfCancellationRequested();
             Assert.Equal(new ETag(_version.ToString()), expectedETag);
             State = state;
             _version++;
+            AfterWrite?.Invoke(state);
             return Task.CompletedTask;
         }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
