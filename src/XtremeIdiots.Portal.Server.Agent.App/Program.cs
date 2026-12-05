@@ -138,6 +138,20 @@ builder.Services.AddSingleton<IServerSyncService, ServerSyncService>();
 builder.Services.AddSingleton<IRconBroadcastService, RconBroadcastService>();
 builder.Services.AddSingleton<ICod4xCvarProbe, Cod4xCvarProbe>();
 builder.Services.AddSingleton<ICoD4xPluginLifecycleService, CoD4xPluginLifecycleService>();
+var pluginCredentialOptions = builder.Configuration
+    .GetSection(CoD4xPluginCredentialOptions.SectionName).Get<CoD4xPluginCredentialOptions>() ?? new();
+pluginCredentialOptions.Validate();
+builder.Services.AddSingleton(pluginCredentialOptions);
+builder.Services.AddHttpClient("CoD4xPluginSubscriptions").RemoveAllLoggers();
+builder.Services.AddSingleton<IPluginCredentialJournal, PluginCredentialJournal>();
+builder.Services.AddSingleton<IApiManagementPluginSubscriptions>(sp => new ApiManagementPluginSubscriptions(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("CoD4xPluginSubscriptions"),
+    new DefaultAzureCredential(new DefaultAzureCredentialOptions
+    {
+        ManagedIdentityClientId = builder.Configuration["AZURE_CLIENT_ID"]
+    }),
+    pluginCredentialOptions));
+builder.Services.AddSingleton<ICoD4xPluginCredentialRotation, CoD4xPluginCredentialRotation>();
 builder.Services.AddSingleton<IBanFilePathResolver, BanFilePathResolver>();
 builder.Services.AddSingleton<IRemoteFileClientFactory, RemoteFileClientFactory>();
 builder.Services.AddSingleton(_ => new RemoteOpsSessionOptions());

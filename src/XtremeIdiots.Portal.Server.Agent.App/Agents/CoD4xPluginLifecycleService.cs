@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -215,13 +216,14 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             ActionResult actionResult;
             try
             {
-                actionResult = await ExecuteActionAsync(
+                actionResult = await ExecuteActionWithCredentialsAsync(
                         repositoryApiClient,
                         context,
                         serversApiClient.CoD4xRcon.V1,
                         settings,
                         settings.RuntimeState,
                         request,
+                        scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>(),
                         ct)
                     .ConfigureAwait(false);
             }
@@ -236,6 +238,13 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 actionResult = ActionResult.Failure("Unexpected CoD4x plugin lifecycle exception.");
             }
 
+            if (actionResult.IsPending)
+            {
+                settings.RuntimeState.LastError = Truncate(actionResult.ErrorMessage, Cod4xPluginSettingsConstants.MaxLastErrorLength);
+                await PersistCredentialPresentationAsync(repositoryApiClient, context.ServerId, settings, request.OperationId, ct).ConfigureAwait(false);
+                return;
+            }
+
             if (!actionResult.IsSuccess)
             {
                 settings.RuntimeState.LastOperationStatus = request.Action == Cod4xPluginOperationAction.Rollback
@@ -246,7 +255,14 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 ApplyOperationTelemetry(settings, request, settings.RuntimeState, actionResult, settings.RuntimeState.LastOperationStatus);
                 settings.OperationRequest = null;
 
-                _ = await TryPersistSettingsAsync(repositoryApiClient, context.ServerId, settings, ct).ConfigureAwait(false);
+                if (scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>()?.Enabled == true)
+                {
+                    await PersistCredentialPresentationAsync(repositoryApiClient, context.ServerId, settings, request.OperationId, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    _ = await TryPersistSettingsAsync(repositoryApiClient, context.ServerId, settings, ct).ConfigureAwait(false);
+                }
                 return;
             }
 
@@ -254,7 +270,14 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             ApplyOperationTelemetry(settings, request, settings.RuntimeState, actionResult, settings.RuntimeState.LastOperationStatus);
             settings.OperationRequest = null;
 
-            _ = await TryPersistSettingsAsync(repositoryApiClient, context.ServerId, settings, ct).ConfigureAwait(false);
+            if (scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>()?.Enabled == true)
+            {
+                await PersistCredentialPresentationAsync(repositoryApiClient, context.ServerId, settings, request.OperationId, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                _ = await TryPersistSettingsAsync(repositoryApiClient, context.ServerId, settings, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -528,6 +551,91 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         return removed;
     }
 
+    private async Task<ActionResult> ExecuteActionWithCredentialsAsync(
+        IRepositoryApiClient repositoryApiClient,
+        ServerContext context,
+        ICoD4xRconApi coD4xRconApi,
+        Cod4xPluginSettingsDocument settings,
+        Cod4xPluginRuntimeState runtimeState,
+        Cod4xPluginOperationRequest request,
+        ICoD4xPluginCredentialRotation? rotation,
+        CancellationToken ct)
+    {
+        if (request.Action == Cod4xPluginOperationAction.Unload)
+        {
+            return await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, null, ct).ConfigureAwait(false);
+        }
+        if (rotation is null && _configuration.GetValue<bool>($"{CoD4xPluginCredentialOptions.SectionName}:Enabled"))
+        {
+            return ActionResult.Failure("Per-server credential management is unavailable; shared-key fallback is disabled.");
+        }
+        if (rotation?.Enabled != true)
+        {
+            if (rotation is not null && await rotation.HasJournalAsync(context.ServerId, ct).ConfigureAwait(false))
+            {
+                return ActionResult.Failure("This server has a credential journal; enable credential management before installing. Shared-key fallback is disabled.");
+            }
+            return await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, null, ct).ConfigureAwait(false);
+        }
+
+        var targetVersion = request.Action == Cod4xPluginOperationAction.Rollback
+            ? runtimeState.PreviousKnownGoodVersion?.Trim()
+            : request.TargetVersion?.Trim();
+        if (targetVersion is null || !SupportsCredentialReceipts(targetVersion))
+        {
+            return ActionResult.Failure("Per-server credential rotation requires plugin 0.5 or later, including rollback targets.");
+        }
+        if (GetValidAgentName(context) is null ||
+            !TryResolveExpectedEndpoint(context, out _, out _, out _))
+        {
+            return ActionResult.Failure("Credential rotation requires a valid agent name and registered IPv4/query-port endpoint.");
+        }
+        if (!TryEvaluateRolloutDecision(request, out _, out var rolloutError))
+        {
+            return ActionResult.Failure(rolloutError);
+        }
+
+        ActionResult? installed = null;
+        string? pendingError = null;
+        try
+        {
+            var result = await rotation.ExecuteAsync(context.ServerId, request.OperationId!, targetVersion,
+                async (candidate, token) =>
+                {
+                    installed = await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, candidate, token).ConfigureAwait(false);
+                    pendingError = installed.ErrorMessage;
+                    return installed.IsSuccess ? null : installed.ErrorMessage ?? "Plugin installation failed.";
+                },
+                async (candidate, token) =>
+                {
+                    var (probe, health) = await ProbePluginStateAsync(context, coD4xRconApi, targetVersion, token).ConfigureAwait(false);
+                    if (probe != PluginProbeState.Healthy)
+                    {
+                        return pendingError = health.ErrorMessage ?? "The expected plugin is not loaded.";
+                    }
+                    var response = await coD4xRconApi.PortalPluginHealth(context.ServerId, token).ConfigureAwait(false);
+                    if (!response.IsSuccess)
+                    {
+                        return pendingError = BuildApiFailureMessage("portalpluginhealth", response);
+                    }
+                    return pendingError = ValidateCredentialReceipt(response.Result?.Data, targetVersion, context, candidate.RotationId, candidate.Key);
+                }, ct).ConfigureAwait(false);
+
+            return result == PluginCredentialRotationResult.Complete
+                ? ActionResult.Success(targetVersion, healthStatus: "healthy", reportedVersion: targetVersion)
+                : ActionResult.Pending(pendingError ?? "Credential rotation is in progress; the current credential remains valid.");
+        }
+        catch (PluginCredentialConflictException ex)
+        {
+            return ActionResult.Failure(ex.Message);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "[{Title}] Credential operation interrupted; retaining it for recovery", context.Title);
+            return ActionResult.Pending("Credential rotation was interrupted; the current credential remains valid and the operation will be retried.");
+        }
+    }
+
     private async Task<ActionResult> ExecuteActionAsync(
         IRepositoryApiClient repositoryApiClient,
         ServerContext context,
@@ -535,6 +643,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginRuntimeState runtimeState,
         Cod4xPluginOperationRequest request,
+        PluginCredentialCandidate? credential,
         CancellationToken ct)
     {
         if (request.Action is Cod4xPluginOperationAction.Install or Cod4xPluginOperationAction.Rollback
@@ -557,8 +666,8 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         return request.Action switch
         {
-            Cod4xPluginOperationAction.Install => await ExecuteInstallAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, ct).ConfigureAwait(false),
-            Cod4xPluginOperationAction.Rollback => await ExecuteRollbackAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, ct).ConfigureAwait(false),
+            Cod4xPluginOperationAction.Install => await ExecuteInstallAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, credential, ct).ConfigureAwait(false),
+            Cod4xPluginOperationAction.Rollback => await ExecuteRollbackAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, credential, ct).ConfigureAwait(false),
             Cod4xPluginOperationAction.Unload => await ExecuteUnloadAsync(context, coD4xRconApi, ct).ConfigureAwait(false),
             _ => ActionResult.Failure($"Unsupported CoD4x plugin lifecycle action '{request.Action}'.")
         };
@@ -571,6 +680,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginRuntimeState runtimeState,
         Cod4xPluginOperationRequest request,
+        PluginCredentialCandidate? credential,
         CancellationToken ct)
     {
         var targetVersion = request.TargetVersion?.Trim();
@@ -595,7 +705,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 rolloutGatePassed: false);
         }
 
-        if (string.Equals(runtimeState.CurrentVersion?.Trim(), targetVersion, StringComparison.OrdinalIgnoreCase))
+        if (credential is null && string.Equals(runtimeState.CurrentVersion?.Trim(), targetVersion, StringComparison.OrdinalIgnoreCase))
         {
             var alreadyLoadedResult = await VerifyPluginHealthAsync(context, coD4xRconApi, targetVersion, ct).ConfigureAwait(false);
             if (alreadyLoadedResult.IsSuccess)
@@ -622,7 +732,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         await TryBestEffortUnloadAsync(context, coD4xRconApi, ct).ConfigureAwait(false);
 
-        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, settings, request, targetVersion, ct).ConfigureAwait(false);
+        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, settings, request, targetVersion, credential, ct).ConfigureAwait(false);
         if (!uploadResult.IsSuccess)
         {
             uploadResult.RolloutStage = rolloutDecision.Stage;
@@ -673,6 +783,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginRuntimeState runtimeState,
         Cod4xPluginOperationRequest request,
+        PluginCredentialCandidate? credential,
         CancellationToken ct)
     {
         var rollbackVersion = runtimeState.PreviousKnownGoodVersion?.Trim();
@@ -701,7 +812,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         await TryBestEffortUnloadAsync(context, coD4xRconApi, ct).ConfigureAwait(false);
 
-        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, settings, request, rollbackVersion, ct).ConfigureAwait(false);
+        var uploadResult = await UploadPluginAssetsAsync(repositoryApiClient, context, settings, request, rollbackVersion, credential, ct).ConfigureAwait(false);
         if (!uploadResult.IsSuccess)
         {
             uploadResult.RolloutStage = rolloutDecision.Stage;
@@ -885,6 +996,84 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             ? version[1..]
             : version;
 
+    internal static bool SupportsCredentialReceipts(string version)
+    {
+        var match = Regex.Match(version, @"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+        return match.Success &&
+            int.TryParse(match.Groups[1].Value, out var major) &&
+            int.TryParse(match.Groups[2].Value, out var minor) &&
+            (major > 0 || minor >= 5);
+    }
+
+    internal static string? ValidateCredentialReceipt(
+        string? output,
+        string expectedVersion,
+        ServerContext context,
+        Guid rotationId,
+        string candidateKey)
+    {
+        if (output?.Length > 16384)
+        {
+            return "portalpluginhealth exceeded the credential receipt response limit.";
+        }
+
+        if (rotationId == Guid.Empty || context.ServerId == Guid.Empty ||
+            candidateKey.Length is < 1 or > 256)
+        {
+            return "Credential rotation identity or candidate key is invalid.";
+        }
+
+        if (!SupportsCredentialReceipts(expectedVersion))
+        {
+            return "Credential rotation requires a receipt-capable plugin version (0.5 or later).";
+        }
+
+        var healthError = ValidateRulesHealth(output, expectedVersion, context);
+        if (healthError is not null)
+        {
+            return healthError;
+        }
+
+        var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var token in output!.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = token.IndexOf('=');
+            if (separator <= 0 || !token[..separator].StartsWith("credentialReceipt", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!fields.TryAdd(token[..separator], token[(separator + 1)..]))
+            {
+                return "portalpluginhealth returned duplicate credential receipt fields.";
+            }
+        }
+
+        if (!fields.TryGetValue("credentialReceiptVersion", out var receiptVersion) || receiptVersion != "2" ||
+            !fields.TryGetValue("credentialReceiptPresent", out var present) || present != "true" ||
+            !fields.TryGetValue("credentialReceiptServerId", out var serverId) || serverId != context.ServerId.ToString("D") ||
+            !fields.TryGetValue("credentialReceiptSubscriptionId", out var subscriptionId) ||
+            subscriptionId != $"cod4x-server-{context.ServerId:D}" ||
+            !fields.TryGetValue("credentialReceiptRotationId", out var reportedRotationId) || reportedRotationId != rotationId.ToString("D") ||
+            !fields.TryGetValue("credentialReceiptNonce", out var nonce) ||
+            !Guid.TryParseExact(nonce, "D", out var parsedNonce) || parsedNonce == Guid.Empty || nonce != parsedNonce.ToString("D") ||
+            !fields.TryGetValue("credentialReceiptMac", out var mac) || mac.Length != 64 ||
+            !mac.All(static ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f'))
+        {
+            return "portalpluginhealth did not prove acceptance using the current server subscription and candidate credential.";
+        }
+
+        var message = $"portal-cod4x-credential-receipt:v2\n{serverId}\n{subscriptionId}\n{reportedRotationId}\n{nonce}";
+        var expectedMac = HMACSHA256.HashData(Encoding.UTF8.GetBytes(candidateKey), Encoding.UTF8.GetBytes(message));
+        if (!CryptographicOperations.FixedTimeEquals(expectedMac, Convert.FromHexString(mac)))
+        {
+            return "portalpluginhealth credential receipt MAC did not match the staged key.";
+        }
+
+        return null;
+    }
+
     /// <summary>
     /// Probes the loaded-plugin state via the <c>pluginInfo</c> RCON command, distinguishing a
     /// transient RCON/server outage (<see cref="PluginProbeState.Unreachable"/>) from genuine drift
@@ -954,6 +1143,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginOperationRequest request,
         string version,
+        PluginCredentialCandidate? credential,
         CancellationToken ct)
     {
         if (!TryResolveArtifactPath(request, out var artifactPath, out var artifactPathError))
@@ -997,6 +1187,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 settings,
                 request,
                 version,
+                credential,
                 portalPluginHealthRuntimeConfig,
                 out var runtimeConfig,
                 out var runtimeConfigError))
@@ -1122,6 +1313,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginOperationRequest request,
         string version,
+        PluginCredentialCandidate? credential,
         PortalPluginHealthCommandRuntimeConfig portalPluginHealthRuntimeConfig,
         out PluginRuntimeConfigDocument runtimeConfig,
         out string error)
@@ -1171,7 +1363,8 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             return false;
         }
 
-        runtimeConfig.IngestSubscriptionKey = ResolveRuntimeConfigStringValue(
+        runtimeConfig.CredentialRotationId = credential?.RotationId.ToString("D");
+        runtimeConfig.IngestSubscriptionKey = credential?.Key ?? ResolveRuntimeConfigStringValue(
             null,
             null,
             RuntimeConfigIngestSubscriptionKeyKey,
@@ -1840,6 +2033,37 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         }
 
         runtimeState.CurrentVersion = effectiveVersion;
+    }
+
+    private async Task PersistCredentialPresentationAsync(
+        IRepositoryApiClient repositoryApiClient, Guid serverId, Cod4xPluginSettingsDocument settings,
+        string operationId, CancellationToken ct)
+    {
+        var result = await repositoryApiClient.GameServerConfigurations.V1.GetConfigurations(serverId, ct).ConfigureAwait(false);
+        var document = result.Result?.Data?.Items?.FirstOrDefault(static item =>
+            string.Equals(item.Namespace, Cod4xPluginSettingsConstants.Namespace, StringComparison.OrdinalIgnoreCase));
+        if (!result.IsSuccess || document is null ||
+            !TryDeserializeSettings(document.Configuration, out var latest) || latest is null)
+        {
+            _logger.LogWarning("Unable to refresh credential operation presentation for server {ServerId}; journal state remains authoritative", serverId);
+            return;
+        }
+        latest.RuntimeState = settings.RuntimeState;
+        if (settings.OperationRequest is null && latest.OperationRequest?.OperationId == operationId)
+        {
+            latest.OperationRequest = null;
+        }
+        IDictionary<string, JsonElement>? source = settings.ExtensionData;
+        foreach (var key in new[] { ExtensionKeyHealthReport, ExtensionKeyRolloutEvaluation })
+        {
+            if (TryGetElementFromDictionary(source, key, out var value))
+            {
+                latest.ExtensionData ??= new Dictionary<string, JsonElement>();
+                latest.ExtensionData[key] = value;
+            }
+        }
+        SanitizeSensitiveRuntimeConfigData(latest);
+        _ = await TryPersistSettingsAsync(repositoryApiClient, serverId, latest, ct).ConfigureAwait(false);
     }
 
     private async Task<bool> TryPersistSettingsAsync(
@@ -2977,6 +3201,13 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 rolloutStage: rolloutStage,
                 rolloutGatePassed: rolloutGatePassed);
 
+        public static ActionResult Pending(string? error)
+        {
+            var result = Failure(error);
+            result.IsPending = true;
+            return result;
+        }
+
         public static ActionResult Failure(
             string? errorMessage,
             string? healthStatus = null,
@@ -3015,6 +3246,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         }
 
         public bool IsSuccess { get; }
+        public bool IsPending { get; private set; }
 
         public string? EffectiveVersion { get; }
 
@@ -3114,6 +3346,10 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         [JsonPropertyName("ingestSubscriptionKey")]
         public string IngestSubscriptionKey { get; set; } = string.Empty;
+
+        [JsonPropertyName("credentialRotationId")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CredentialRotationId { get; set; }
 
         [JsonPropertyName("gameType")]
         public string GameType { get; set; } = string.Empty;
