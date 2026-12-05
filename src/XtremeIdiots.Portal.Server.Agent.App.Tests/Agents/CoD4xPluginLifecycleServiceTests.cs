@@ -157,7 +157,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             })
             .Returns(Task.CompletedTask);
         var service = CreateService();
-        var context = CreateContext();
+        var context = CreateContext() with { Hostname = "game.example.com" };
 
         await service.ExecuteAsync(context, CancellationToken.None);
         await service.ExecuteAsync(context, CancellationToken.None);
@@ -909,11 +909,213 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             Assert.Equal(120, runtimeConfigDocument.RootElement.GetProperty("refreshIntervalSeconds").GetInt32());
             Assert.True(runtimeConfigDocument.RootElement.GetProperty("portalPluginHealthEnabled").GetBoolean());
             Assert.Equal(98, runtimeConfigDocument.RootElement.GetProperty("portalPluginHealthMinPower").GetInt32());
+            Assert.Equal(28960, runtimeConfigDocument.RootElement.GetProperty("expectedListenPort").GetInt32());
+            Assert.Equal("192.0.2.1", runtimeConfigDocument.RootElement.GetProperty("expectedBindIp").GetString());
         }
         finally
         {
             TryDeleteFile(artifactPath);
         }
+    }
+
+    [Theory]
+    [InlineData(" 74.91.116.93 ", 1, "74.91.116.93", "0.4.0")]
+    [InlineData("192.0.2.1", 65535, "192.0.2.1", "1.2.3")]
+    public async Task ExecuteAsync_InstallRequest_ProjectsExpectedPairFromPortalEndpoint(
+        string hostname, int expectedPort, string expectedIp, string version)
+    {
+        var artifactPath = CreateTemporaryArtifact(".so");
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = "/fs_homepath/plugins",
+            ExtensionData = new Dictionary<string, JsonElement>
+            {
+                ["runtimeConfig"] = ToJsonElement(new { expectedBindIp = "198.51.100.1", expectedListenPort = 1234 })
+            },
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "0.3.5" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "endpoint-install",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = version,
+                ExtensionData = new Dictionary<string, JsonElement> { ["artifactPath"] = ToJsonElement(artifactPath) }
+            }
+        };
+        try
+        {
+            SetupConfiguration(settings);
+            _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult($"portal-cod4x-plugin version {version}"));
+            _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult(RulesHealth(version)));
+            string? uploadedConfig = null;
+            _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Callback<Stream, string, CancellationToken>((content, path, _) =>
+                {
+                    if (path == "/fs_homepath/portal-cod4x-plugin.config.json")
+                    {
+                        using var reader = new StreamReader(content, Encoding.UTF8, leaveOpen: true);
+                        uploadedConfig = reader.ReadToEnd();
+                    }
+                }).Returns(Task.CompletedTask);
+            var persistedPayloads = new List<UpsertConfigurationDto>();
+            _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                    _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+                .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+            await CreateService().ExecuteAsync(CreateContext() with { Hostname = hostname, QueryPort = expectedPort }, CancellationToken.None);
+
+            Assert.NotNull(uploadedConfig);
+            using var document = JsonDocument.Parse(uploadedConfig);
+            Assert.Equal(expectedPort, document.RootElement.GetProperty("expectedListenPort").GetInt32());
+            Assert.Equal(expectedIp, document.RootElement.GetProperty("expectedBindIp").GetString());
+            var persisted = DeserializeSettings(persistedPayloads[^1].Configuration);
+            Assert.Equal(Cod4xPluginOperationStatus.Succeeded, persisted.RuntimeState!.LastOperationStatus);
+        }
+        finally
+        {
+            TryDeleteFile(artifactPath);
+        }
+    }
+
+    [Theory]
+    [InlineData("192.0.2.1", 0, Cod4xPluginOperationAction.Install)]
+    [InlineData("192.0.2.1", 65536, Cod4xPluginOperationAction.Rollback)]
+    [InlineData("game.example.com", 28960, Cod4xPluginOperationAction.Install)]
+    [InlineData("0.0.0.0", 28960, Cod4xPluginOperationAction.Rollback)]
+    [InlineData("::1", 28960, Cod4xPluginOperationAction.Install)]
+    [InlineData("127.0.0.1", 28960, Cod4xPluginOperationAction.Install)]
+    [InlineData("224.0.0.1", 28960, Cod4xPluginOperationAction.Install)]
+    [InlineData("192.0.2", 28960, Cod4xPluginOperationAction.Install)]
+    [InlineData("", 28960, Cod4xPluginOperationAction.Install)]
+    public async Task ExecuteAsync_InvalidExpectedEndpoint_FailsBeforeTargetModification(
+        string hostname, int queryPort, Cod4xPluginOperationAction action)
+    {
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "1.0.0", PreviousKnownGoodVersion = "0.4.0" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "invalid-endpoint",
+                Action = action,
+                TargetVersion = "1.2.3"
+            }
+        };
+        SetupConfiguration(settings);
+        var persistedPayloads = new List<UpsertConfigurationDto>();
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+        await CreateService().ExecuteAsync(CreateContext() with { Hostname = hostname, QueryPort = queryPort }, CancellationToken.None);
+
+        var persisted = DeserializeSettings(persistedPayloads[^1].Configuration);
+        Assert.Equal(action == Cod4xPluginOperationAction.Rollback
+            ? Cod4xPluginOperationStatus.RollbackFailed
+            : Cod4xPluginOperationStatus.Failed, persisted.RuntimeState!.LastOperationStatus);
+        Assert.Contains("expected", persisted.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.LoadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(Cod4xPluginOperationAction.Install)]
+    [InlineData(Cod4xPluginOperationAction.Rollback)]
+    public async Task ExecuteAsync_LegacyVersion_AllowsDnsEndpointAndReportsUnguarded(Cod4xPluginOperationAction action)
+    {
+        const string version = "0.3.5";
+        var artifactPath = CreateTemporaryArtifact(".so");
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = "/fs_homepath/plugins",
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "1.2.3", PreviousKnownGoodVersion = version },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "legacy-endpoint",
+                Action = action,
+                TargetVersion = version,
+                ExtensionData = CreateExtensionData("artifactPath", artifactPath)
+            }
+        };
+        try
+        {
+            SetupConfiguration(settings);
+            _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult($"portal-cod4x-plugin version {version}"));
+            _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult(RulesHealth(version)));
+            string? uploadedConfig = null;
+            _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Callback<Stream, string, CancellationToken>((content, path, _) =>
+                {
+                    if (path == "/fs_homepath/portal-cod4x-plugin.config.json")
+                    {
+                        using var reader = new StreamReader(content, Encoding.UTF8, leaveOpen: true);
+                        uploadedConfig = reader.ReadToEnd();
+                    }
+                }).Returns(Task.CompletedTask);
+            var persistedPayloads = new List<UpsertConfigurationDto>();
+            _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                    _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+                .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+            await CreateService().ExecuteAsync(CreateContext() with { Hostname = "game.example.com" }, CancellationToken.None);
+
+            var persisted = DeserializeSettings(persistedPayloads[^1].Configuration);
+            Assert.Equal(action == Cod4xPluginOperationAction.Rollback
+                ? Cod4xPluginOperationStatus.RollbackSucceeded
+                : Cod4xPluginOperationStatus.Succeeded, persisted.RuntimeState!.LastOperationStatus);
+            Assert.NotNull(uploadedConfig);
+            using var document = JsonDocument.Parse(uploadedConfig);
+            Assert.False(document.RootElement.TryGetProperty("expectedListenPort", out _));
+            Assert.False(document.RootElement.TryGetProperty("expectedBindIp", out _));
+            Assert.Contains(_logger.Entries, entry => entry.Level == LogLevel.Warning &&
+                entry.Message.Contains("unguarded", StringComparison.Ordinal));
+        }
+        finally
+        {
+            TryDeleteFile(artifactPath);
+        }
+    }
+
+    [Theory]
+    [InlineData("0.4.0")]
+    [InlineData("v0.4.0-preview")]
+    [InlineData("unknown")]
+    public async Task ExecuteAsync_GuardedOrUnknownVersion_RejectsDnsBeforeUnload(string version)
+    {
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "0.3.5" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "guarded-endpoint",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = version
+            }
+        };
+        SetupConfiguration(settings);
+        var persistedPayloads = new List<UpsertConfigurationDto>();
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+        await CreateService().ExecuteAsync(CreateContext() with { Hostname = "game.example.com" }, CancellationToken.None);
+
+        var persisted = DeserializeSettings(persistedPayloads[^1].Configuration);
+        Assert.Equal(Cod4xPluginOperationStatus.Failed, persisted.RuntimeState!.LastOperationStatus);
+        Assert.Contains("expectedBindIp", persisted.RuntimeState.LastError);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -2830,7 +3032,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             FtpUsername = "user",
             FtpPassword = "pass",
             LogFilePath = "/logs/games_mp.log",
-            Hostname = "game.example.com",
+            Hostname = "192.0.2.1",
             QueryPort = 28960,
             RconPassword = "secret",
             FtpEnabled = true,
