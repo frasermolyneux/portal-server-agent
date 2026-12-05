@@ -162,6 +162,16 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 return;
             }
 
+            if (scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>() is not null &&
+                !string.IsNullOrWhiteSpace(request.OperationId) &&
+                settings.RuntimeState is { } pendingRuntime &&
+                pendingRuntime.LastOperationId == request.OperationId &&
+                pendingRuntime.LastOperationStatus is Cod4xPluginOperationStatus.Running or Cod4xPluginOperationStatus.RollbackStarted)
+            {
+                _logger.LogWarning("[{Title}] Retaining an in-progress plugin operation until its request is valid", context.Title);
+                return;
+            }
+
             settings.RuntimeState ??= new Cod4xPluginRuntimeState();
             settings.RuntimeState.LastOperationId = Truncate(request.OperationId, Cod4xPluginSettingsConstants.MaxOperationIdLength);
             settings.RuntimeState.LastOperationStatus = request.Action == Cod4xPluginOperationAction.Rollback
@@ -242,7 +252,9 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                     context.Title,
                     request.Action);
 
-                actionResult = ActionResult.Failure("Unexpected CoD4x plugin lifecycle exception.");
+                actionResult = rotation?.Enabled == true && request.Action != Cod4xPluginOperationAction.Unload
+                    ? ActionResult.Pending("Unexpected CoD4x plugin lifecycle exception; the operation will be retried.")
+                    : ActionResult.Failure("Unexpected CoD4x plugin lifecycle exception.");
             }
 
             if (actionResult.IsPending)
@@ -576,37 +588,59 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         }
         if (rotation?.Enabled != true)
         {
-            if (rotation is not null && await rotation.HasJournalAsync(context.ServerId, ct).ConfigureAwait(false))
+            if (rotation is not null)
             {
-                _logger.LogWarning("[{Title}] Credential management is disabled; retaining the queued operation without shared-key fallback", context.Title);
-                return ActionResult.Pending("This server has a credential journal; enable credential management to resume. Shared-key fallback is disabled.");
+                try
+                {
+                    if (await rotation.HasJournalAsync(context.ServerId, ct).ConfigureAwait(false))
+                    {
+                        _logger.LogWarning("[{Title}] Credential management is disabled; retaining the queued operation without shared-key fallback", context.Title);
+                        return ActionResult.Pending("This server has a credential journal; enable credential management to resume. Shared-key fallback is disabled.");
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning("[{Title}] Unable to check the credential journal ({ErrorType}); retaining the operation without shared-key fallback",
+                        context.Title, ex.GetType().Name);
+                    return ActionResult.Pending("Credential journal lookup failed; the operation will be retried without shared-key fallback.");
+                }
             }
             return await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, null, ct).ConfigureAwait(false);
         }
 
-        var targetVersion = request.Action == Cod4xPluginOperationAction.Rollback
+        var targetVersion = (request.Action == Cod4xPluginOperationAction.Rollback
             ? runtimeState.PreviousKnownGoodVersion?.Trim()
-            : request.TargetVersion?.Trim();
-        if (targetVersion is null || targetVersion.Length > Cod4xPluginSettingsConstants.MaxVersionLength || !IsValidVersionToken(targetVersion))
+            : request.TargetVersion?.Trim()) ?? string.Empty;
+        var rolloutDecision = RolloutDecision.Default;
+        ActionResult? validationFailure = null;
+        string? pauseReason = null;
+        if (string.IsNullOrEmpty(targetVersion) || targetVersion.Length > Cod4xPluginSettingsConstants.MaxVersionLength || !IsValidVersionToken(targetVersion))
         {
-            return ActionResult.Failure("Credential rotation target version is invalid.");
+            validationFailure = ActionResult.Failure("Credential rotation target version is invalid.");
+            pauseReason = "target version";
         }
-        if (!SupportsCredentialReceipts(targetVersion))
+        else if (!SupportsCredentialReceipts(targetVersion))
         {
-            return ActionResult.Failure("Per-server credential rotation requires plugin 0.5 or later, including rollback targets.");
+            validationFailure = ActionResult.Failure("Per-server credential rotation requires plugin 0.5 or later, including rollback targets.");
+            pauseReason = "target version";
         }
-        if (GetValidAgentName(context) is null ||
+        else if (GetValidAgentName(context) is null ||
             !TryResolveExpectedEndpoint(context, out _, out _, out _))
         {
-            return ActionResult.Failure("Credential rotation requires a valid agent name and registered IPv4/query-port endpoint.");
+            validationFailure = ActionResult.Failure("Credential rotation requires a valid agent name and registered IPv4/query-port endpoint.");
+            pauseReason = "agent name or endpoint";
         }
-        if (!TryEvaluateRolloutDecision(request, out var rolloutDecision, out var rolloutError))
+        else if (!TryEvaluateRolloutDecision(request, out rolloutDecision, out var rolloutError))
         {
-            return ActionResult.Failure(rolloutError);
+            validationFailure = ActionResult.Failure(rolloutError, healthStatus: "rollout-blocked",
+                rolloutStage: rolloutDecision.Stage, rolloutGatePassed: false);
+            pauseReason = "rollout gate";
+        }
+        else if (!TryResolvePluginArtifact(settings, request, out _, out _, out _, out var artifactError))
+        {
+            validationFailure = ActionResult.Failure(artifactError);
         }
 
-        var startValidationError = TryResolvePluginArtifact(settings, request, out _, out _, out _, out var artifactError)
-            ? null : artifactError;
         ActionResult? installed = null;
         string? pendingError = null;
         try
@@ -639,11 +673,17 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                         return pendingError = BuildApiFailureMessage("portalpluginhealth", response);
                     }
                     return pendingError = ValidateCredentialReceipt(response.Result?.Data, targetVersion, context, candidate.RotationId, candidate.Key);
-                }, ct, startValidationError).ConfigureAwait(false);
+                }, ct, validationFailure?.ErrorMessage, pauseReason is not null).ConfigureAwait(false);
 
             if (result == PluginCredentialRotationResult.InvalidRequest)
             {
-                return ActionResult.Failure(startValidationError ?? "Invalid plugin artifact request.");
+                return validationFailure ?? ActionResult.Failure("Invalid plugin operation request.");
+            }
+            if (result == PluginCredentialRotationResult.Pending && pauseReason is not null)
+            {
+                _logger.LogWarning("[{Title}] Credential rotation is paused until its {Reason} is valid; the existing credential remains valid",
+                    context.Title, pauseReason);
+                return ActionResult.Pending(validationFailure?.ErrorMessage);
             }
             return result == PluginCredentialRotationResult.Complete
                 ? ActionResult.Success(targetVersion, healthStatus: "healthy", reportedVersion: targetVersion,
@@ -1170,7 +1210,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
     {
         if (!TryResolvePluginArtifact(settings, request, out var artifactPath, out var rootDirectory, out var extension, out var artifactError))
         {
-            _logger.LogWarning("[{Title}] Invalid plugin artifact request: {Error}", context.Title, artifactError);
+            _logger.LogWarning("[{Title}] Invalid plugin artifact request; check the path, extension, plugin root and blob metadata", context.Title);
             return ActionResult.Failure(artifactError);
         }
 
@@ -1179,7 +1219,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             var stageResult = await TryStageArtifactFromBlobAsync(request, artifactPath, ct).ConfigureAwait(false);
             if (!stageResult.IsSuccess)
             {
-                _logger.LogWarning("[{Title}] Plugin artifact staging did not complete: {Error}", context.Title, stageResult.ErrorMessage);
+                _logger.LogWarning("[{Title}] Plugin artifact staging did not complete; the operation can be retried", context.Title);
                 return ActionResult.Failure($"Plugin artifact path '{artifactPath}' does not exist. {stageResult.ErrorMessage}");
             }
 

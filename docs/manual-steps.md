@@ -139,7 +139,10 @@ Agent-owned runtime/health/rollout presentation updates do not restart the
 server agent. Operator configuration and operation-request changes still do.
 A confirmed unloaded plugin during a pending rotation is restored with the
 same staged credential; an RCON outage or missing receipt alone does not
-trigger reinstallation.
+trigger reinstallation. A pending operation pauses without changing keys if
+its target, agent name, endpoint or rollout gate becomes invalid; restore
+the original values to resume. If management is disabled and the journal
+cannot be checked, the operation stays queued without shared-key fallback.
 
 The separate leased journal is `server-locks/credentials/{gameServerId}.json`;
 the existing server lock/playtime outbox payload is unchanged. It contains

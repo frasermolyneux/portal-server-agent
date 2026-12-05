@@ -67,6 +67,71 @@ public class CoD4xPluginCredentialRotationTests
         Assert.Equal(2, api.Writes);
     }
 
+    [Theory]
+    [InlineData("Provisioning")]
+    [InlineData("StagePrepared")]
+    [InlineData("Installing")]
+    [InlineData("WaitingReceipt")]
+    public async Task Rotation_PausesAndResumesExistingOperationWhenPreflightChanges(string phaseName)
+    {
+        var phase = Enum.Parse<CredentialRotationPhase>(phaseName);
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        var installs = 0;
+        var verifies = 0;
+        Task<string?> Install(PluginCredentialCandidate _, CancellationToken __)
+        {
+            installs++;
+            return Task.FromResult<string?>(null);
+        }
+        Task<string?> Verify(PluginCredentialCandidate _, CancellationToken __)
+        {
+            verifies++;
+            return Task.FromResult<string?>(null);
+        }
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            Install, Verify, CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == phase);
+        var before = journal.State;
+        var writes = api.Writes;
+        var previousInstalls = installs;
+        var previousVerifies = verifies;
+
+        var result = await service.ExecuteAsync(serverId, "next", string.Empty, Install, Verify,
+            CancellationToken.None, "Operation validation failed.", pauseExistingOnValidationError: true);
+
+        Assert.Equal(PluginCredentialRotationResult.Pending, result);
+        Assert.Equal(before, journal.State);
+        Assert.Equal(writes, api.Writes);
+        Assert.Equal(previousInstalls, installs);
+        Assert.Equal(previousVerifies, verifies);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.Complete);
+    }
+
+    [Fact]
+    public async Task Rotation_ChangedTargetCanBeRestoredWithoutLosingTheStagedOperation()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        Task<PluginCredentialRotationResult> Tick(string target) => service.ExecuteAsync(serverId, "next", target,
+            (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>(null), CancellationToken.None);
+        await UntilAsync(() => Tick("v0.5.1"), () => journal.State.Phase == CredentialRotationPhase.Installing);
+        var before = journal.State;
+        var writes = api.Writes;
+
+        Assert.Equal(PluginCredentialRotationResult.Pending, await Tick("v0.5.2"));
+
+        Assert.Equal(before, journal.State);
+        Assert.Equal(writes, api.Writes);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        await UntilAsync(() => Tick("v0.5.1"), () => journal.State.Phase == CredentialRotationPhase.Complete);
+    }
+
     [Fact]
     public async Task Rotation_KeepsOldKeyUntilProofAndSameVersionNewOperationRotatesAgain()
     {

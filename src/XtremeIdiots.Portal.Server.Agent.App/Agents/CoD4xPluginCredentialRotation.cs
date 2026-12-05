@@ -20,7 +20,7 @@ internal interface ICoD4xPluginCredentialRotation
         Guid serverId, string operationId, string targetVersion,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> verifyReceipt,
-        CancellationToken ct, string? startValidationError = null);
+        CancellationToken ct, string? startValidationError = null, bool pauseExistingOnValidationError = false);
 }
 
 internal sealed class CoD4xPluginCredentialRotation(
@@ -36,9 +36,10 @@ internal sealed class CoD4xPluginCredentialRotation(
         Guid serverId, string operationId, string targetVersion,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> verifyReceipt,
-        CancellationToken ct, string? startValidationError = null)
+        CancellationToken ct, string? startValidationError = null, bool pauseExistingOnValidationError = false)
     {
-        if (!Enabled || string.IsNullOrWhiteSpace(operationId) || string.IsNullOrWhiteSpace(targetVersion))
+        if (!Enabled || string.IsNullOrWhiteSpace(operationId) ||
+            (string.IsNullOrWhiteSpace(targetVersion) && startValidationError is null))
         {
             throw new InvalidOperationException("Credential rotation requires enabled management and an explicit operation.");
         }
@@ -85,9 +86,19 @@ internal sealed class CoD4xPluginCredentialRotation(
             return PluginCredentialRotationResult.Pending;
         }
 
-        if (state.TargetVersion != targetVersion || state.RotationId == Guid.Empty)
+        if (startValidationError is not null && pauseExistingOnValidationError)
         {
-            throw new PluginCredentialConflictException("The credential operation identity or target version changed.");
+            return PluginCredentialRotationResult.Pending;
+        }
+
+        if (state.RotationId == Guid.Empty)
+        {
+            throw new PluginCredentialConflictException("The credential operation identity is invalid.");
+        }
+        if (state.TargetVersion != targetVersion)
+        {
+            logger.LogWarning("Credential rotation target changed for server {ServerId}; restore the original target to resume", serverId);
+            return PluginCredentialRotationResult.Pending;
         }
 
         try
