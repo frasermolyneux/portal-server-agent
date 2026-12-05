@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -541,6 +543,18 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             return ActionResult.Failure("Plugin agent name is invalid.");
         }
 
+        var targetVersion = request.Action switch
+        {
+            Cod4xPluginOperationAction.Install => request.TargetVersion?.Trim(),
+            Cod4xPluginOperationAction.Rollback => runtimeState.PreviousKnownGoodVersion?.Trim(),
+            _ => null
+        };
+        if (!string.IsNullOrWhiteSpace(targetVersion) && RequiresEndpointGuard(targetVersion)
+            && !TryResolveExpectedEndpoint(context, out _, out _, out var endpointError))
+        {
+            return ActionResult.Failure(endpointError);
+        }
+
         return request.Action switch
         {
             Cod4xPluginOperationAction.Install => await ExecuteInstallAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, ct).ConfigureAwait(false),
@@ -753,7 +767,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         CancellationToken ct)
     {
         var (_, health) = await ProbePluginStateAsync(context, coD4xRconApi, expectedVersion, ct).ConfigureAwait(false);
-        if (!health.IsSuccess || !RequiresRulesHealth(expectedVersion))
+        if (!health.IsSuccess || (!RequiresRulesHealth(expectedVersion) && !RequiresEndpointGuard(expectedVersion)))
         {
             return health;
         }
@@ -765,7 +779,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         }
 
         var output = result.Result?.Data;
-        var error = ValidateRulesHealth(output, expectedVersion, context.ServerId);
+        var error = ValidateRulesHealth(output, expectedVersion, context);
         return error is null
             ? PluginHealthResult.Success(details: Truncate(output, Cod4xPluginSettingsConstants.MaxLastErrorLength))
             : PluginHealthResult.Failure(error, details: Truncate(output, Cod4xPluginSettingsConstants.MaxLastErrorLength));
@@ -781,7 +795,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             (major > 0 || minor >= 3);
     }
 
-    internal static string? ValidateRulesHealth(string? output, string expectedVersion, Guid serverId)
+    internal static string? ValidateRulesHealth(string? output, string expectedVersion, ServerContext context)
     {
         if (string.IsNullOrWhiteSpace(output))
         {
@@ -802,7 +816,12 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 !name.Equals("loadedConfig", StringComparison.OrdinalIgnoreCase) &&
                 !name.Equals("gameServerId", StringComparison.OrdinalIgnoreCase) &&
                 !name.Equals("rulesProtocolVersion", StringComparison.OrdinalIgnoreCase) &&
-                !name.Equals("nativeCapabilities", StringComparison.OrdinalIgnoreCase))
+                !name.Equals("nativeCapabilities", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("endpointGuard", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("endpointGuardConfigured", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("outboundBlocked", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("expectedBindIp", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("expectedListenPort", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -813,15 +832,13 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             }
         }
 
-        var bareExpectedVersion = expectedVersion.StartsWith('v') || expectedVersion.StartsWith('V')
-            ? expectedVersion[1..]
-            : expectedVersion;
+        var bareExpectedVersion = StripVersionPrefix(expectedVersion);
         if (!fields.TryGetValue("pluginVersion", out var version) ||
             !string.Equals(version, bareExpectedVersion, StringComparison.OrdinalIgnoreCase) ||
             !fields.TryGetValue("loadedConfig", out var loadedConfig) ||
             !string.Equals(loadedConfig, "true", StringComparison.OrdinalIgnoreCase) ||
             !fields.TryGetValue("gameServerId", out var reportedServerId) ||
-            !Guid.TryParse(reportedServerId, out var parsedServerId) || parsedServerId != serverId ||
+            !Guid.TryParse(reportedServerId, out var parsedServerId) || parsedServerId != context.ServerId ||
             !fields.TryGetValue("rulesProtocolVersion", out var protocol) || protocol != "1" ||
             !fields.TryGetValue("nativeCapabilities", out var capabilities))
         {
@@ -830,10 +847,43 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         var reportedCapabilities = capabilities.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToHashSet(StringComparer.Ordinal);
-        return reportedCapabilities.IsSupersetOf(["cod4x.player.drop", "cod4x.chat.public", "cod4x.chat.private"])
-            ? null
-            : "portalpluginhealth did not report the required native capabilities.";
+        if (!reportedCapabilities.IsSupersetOf(["cod4x.player.drop", "cod4x.chat.public", "cod4x.chat.private"]))
+        {
+            return "portalpluginhealth did not report the required native capabilities.";
+        }
+
+        if (!RequiresEndpointGuard(expectedVersion))
+        {
+            return null;
+        }
+
+        if (!TryResolveExpectedEndpoint(context, out var expectedPort, out var expectedBindIp, out var endpointError))
+        {
+            return endpointError;
+        }
+
+        if (!fields.TryGetValue("endpointGuard", out var guard) ||
+            !string.Equals(guard, "Matched", StringComparison.OrdinalIgnoreCase) ||
+            !fields.TryGetValue("endpointGuardConfigured", out var configured) ||
+            !string.Equals(configured, "true", StringComparison.OrdinalIgnoreCase) ||
+            !fields.TryGetValue("outboundBlocked", out var blocked) ||
+            !string.Equals(blocked, "false", StringComparison.OrdinalIgnoreCase) ||
+            !fields.TryGetValue("expectedBindIp", out var bindIp) ||
+            !string.Equals(bindIp, $"\"{expectedBindIp}\"", StringComparison.Ordinal) ||
+            !fields.TryGetValue("expectedListenPort", out var port) ||
+            !int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPort) ||
+            parsedPort != expectedPort)
+        {
+            return "portalpluginhealth did not confirm a matched endpoint guard for the Portal IP and query port with Portal I/O allowed.";
+        }
+
+        return null;
     }
+
+    private static string StripVersionPrefix(string version) =>
+        version.Length > 1 && (version[0] is 'v' or 'V') && char.IsAsciiDigit(version[1])
+            ? version[1..]
+            : version;
 
     /// <summary>
     /// Probes the loaded-plugin state via the <c>pluginInfo</c> RCON command, distinguishing a
@@ -864,7 +914,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             return (PluginProbeState.Drifted, PluginHealthResult.Failure("Plugin health check did not return plugin info output."));
         }
 
-        var versionPattern = $@"(?<![\p{{L}}\p{{N}}._-])v?{Regex.Escape(expectedVersion)}(?![\p{{L}}\p{{N}}._-])";
+        var versionPattern = $@"(?<![\p{{L}}\p{{N}}._-])v?{Regex.Escape(StripVersionPrefix(expectedVersion))}(?![\p{{L}}\p{{N}}._-])";
         if (!Regex.IsMatch(pluginInfo, versionPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
         {
             return (
@@ -946,11 +996,20 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 context,
                 settings,
                 request,
+                version,
                 portalPluginHealthRuntimeConfig,
                 out var runtimeConfig,
                 out var runtimeConfigError))
         {
             return ActionResult.Failure(runtimeConfigError);
+        }
+
+        if (!RequiresEndpointGuard(version))
+        {
+            _logger.LogWarning(
+                "[{Title}] CoD4x plugin version {Version} predates endpoint guard support; this deployment is unguarded",
+                context.Title,
+                version);
         }
 
         var remotePluginPath = BuildRemotePluginPath(rootDirectory, extension);
@@ -1062,6 +1121,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         ServerContext context,
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginOperationRequest request,
+        string version,
         PortalPluginHealthCommandRuntimeConfig portalPluginHealthRuntimeConfig,
         out PluginRuntimeConfigDocument runtimeConfig,
         out string error)
@@ -1073,6 +1133,21 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         };
 
         error = string.Empty;
+
+        if (RequiresEndpointGuard(version))
+        {
+            if (!TryResolveExpectedEndpoint(
+                    context,
+                    out var expectedListenPort,
+                    out var expectedBindIp,
+                    out error))
+            {
+                return false;
+            }
+
+            runtimeConfig.ExpectedListenPort = expectedListenPort;
+            runtimeConfig.ExpectedBindIp = expectedBindIp;
+        }
 
         runtimeConfig.IngestBaseUrl = ResolveRuntimeConfigStringValue(
             request.ExtensionData,
@@ -1161,6 +1236,48 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             Cod4xCommandSettingsConstants.MaxPower);
 
         return true;
+    }
+
+    private static bool TryResolveExpectedEndpoint(
+        ServerContext context,
+        out int port,
+        out string bindIp,
+        out string error)
+    {
+        port = context.QueryPort;
+        bindIp = string.Empty;
+        error = string.Empty;
+
+        if (port is < 1 or > 65535)
+        {
+            error = "Plugin expectedListenPort requires a query port between 1 and 65535.";
+            return false;
+        }
+
+        var hostname = context.Hostname?.Trim();
+        if (!IPAddress.TryParse(hostname, out var address)
+            || address.AddressFamily != AddressFamily.InterNetwork
+            || !string.Equals(hostname, address.ToString(), StringComparison.Ordinal)
+            || address.GetAddressBytes()[0] is 0 or >= 224
+            || IPAddress.IsLoopback(address))
+        {
+            error = "Plugin expectedBindIp requires the Portal server Hostname to be a concrete dotted-decimal IPv4 address matching net_ip. DNS names, wildcard, loopback and non-unicast addresses are unsupported; update the Portal endpoint before installing or rolling back.";
+            return false;
+        }
+
+        bindIp = address.ToString();
+        return true;
+    }
+
+    private static bool RequiresEndpointGuard(string version)
+    {
+        var match = Regex.Match(version, @"^v?(\d+)\.(\d+)(?:\.\d+)?(?:[-_][A-Za-z0-9._-]+)?$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+        return !match.Success
+            || !int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var major)
+            || !int.TryParse(match.Groups[2].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var minor)
+            || major != 0
+            || minor >= 4;
     }
 
     private string? GetValidAgentName(ServerContext context)
@@ -3012,6 +3129,14 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         [JsonPropertyName("portalPluginHealthMinPower")]
         public int PortalPluginHealthMinPower { get; set; } = PortalPluginHealthDefaultMinPower;
+
+        [JsonPropertyName("expectedListenPort")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public int? ExpectedListenPort { get; set; }
+
+        [JsonPropertyName("expectedBindIp")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ExpectedBindIp { get; set; }
     }
 
     private readonly record struct PortalPluginHealthCommandRuntimeConfig(bool Enabled, int MinPower);

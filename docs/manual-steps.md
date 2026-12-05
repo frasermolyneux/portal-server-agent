@@ -44,6 +44,41 @@ The agent's CoD4x log parser is built against the **modern** CoD4x log format. T
 - If required runtime config values are missing, lifecycle execution fails closed and records the failure in the `cod4xPlugin` runtime state.
 - Publishing a plugin artifact does not install it. Queue an install operation for the target version on each server; the agent attempts to unload the old plugin, uploads the binary and configuration, loads it, and checks its version with `pluginInfo`. For version 0.3 and later it also checks `portalpluginhealth` for the loaded version, server, configuration, `rulesProtocolVersion=1`, and capabilities `cod4x.player.drop`, `cod4x.chat.public`, and `cod4x.chat.private`. Confirm that the health command returns these fields over RCON on each server before enabling rules. Do not restart a game server merely to validate the rollout.
 
+### CoD4x plugin accidental-copy endpoint guard
+
+For plugin versions 0.4.0 and later, the generated runtime config includes both
+`expectedBindIp` (the Portal server's `Hostname`, as a canonical dotted-decimal IPv4
+address) and `expectedListenPort` (the Portal server's `QueryPort`, an integer from
+1 to 65535). The plugin compares these with its current `net_ip` and `net_port`
+cvars before Portal I/O. A mismatch or unverifiable configured requirement blocks
+Portal I/O while `portalpluginhealth` remains available.
+
+Before requesting a guarded install or rollback, verify that the Portal address
+and query port match the running server's `net_ip` and `net_port`. The Portal
+hostname must be a concrete, non-loopback unicast IPv4 literal; DNS names, wildcard
+addresses and IPv6 are not supported by this guard. The agent does not resolve DNS
+or translate public/NAT endpoints to local binds. Invalid endpoint input fails the
+guarded operation before unloading, loading or uploading to the target. For a
+guarded operation to succeed, `portalpluginhealth` must also report the Portal
+endpoint, `endpointGuard=Matched`, `endpointGuardConfigured=true`, and
+`outboundBlocked=false`.
+
+This is an accidental-copy check for statically bound servers, not cryptographic
+identity. Copies that retain the same cvars, or a deliberately modified plugin,
+are outside its protection.
+
+Deploying the agent does not retrofit existing plugin config files. A
+user-initiated install of a new version regenerates the config; requesting the
+already-current version skips regeneration only when it is healthy and its guard
+matches the Portal endpoint. Requesting an install of an unguarded or mismatched
+current version regenerates its config. Existing configs with neither expected
+key retain legacy behavior until such an install, and older plugin versions ignore
+the added keys. No additional Portal settings fields are required.
+
+Versions below 0.4.0 are deployed without the pair and emit an unguarded warning,
+including on rollback; they do not enforce this check. For safety, versions that
+cannot be classified as an older numeric version require a valid endpoint pair.
+
 ### Rules trigger identity
 
 The agent emits a distinct observation ID for each parsed connect or IP-resolution event and uses it in the Service Bus message ID. An IP-resolution retry retains its ID and original observation time while the same player and connection remain tracked; a continuity reset invalidates that pending identity. Other messages use a fresh message ID per send. Log joins and individually identified RCON players receive a best-effort connection ID, reused for matching IP and status observations and replaced on an observed disconnect or slot occupant change. A partial roster does not establish that missing players have disconnected. Map transitions preserve matching tracked IDs; a transport or publishing continuity failure resets them.
