@@ -115,6 +115,33 @@ public class PluginCredentialJournalTests
         await Assert.ThrowsAsync<InvalidOperationException>(owned.ReadAsync);
     }
 
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")]
+    public async Task ReadAsync_RejectsInvalidCandidateFingerprintDuringStaging(string candidateFingerprint)
+    {
+        var fingerprint = new string('a', 64);
+        SetContent(JsonSerializer.Serialize(new PluginCredentialState
+        {
+            ServerId = _serverId,
+            OperationId = "install",
+            RotationId = Guid.NewGuid(),
+            TargetVersion = "v0.5.1",
+            Phase = CredentialRotationPhase.StagePrepared,
+            ActiveSlot = PluginCredentialSlot.Primary,
+            PendingSlot = PluginCredentialSlot.Secondary,
+            ActiveKeySha256 = fingerprint,
+            BaselinePrimarySha256 = fingerprint,
+            BaselineSecondarySha256 = fingerprint,
+            CandidateKeySha256 = candidateFingerprint,
+            ApiManagementETag = "\"current\""
+        }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, Converters = { new JsonStringEnumConverter() } }));
+        await using var owned = await new TestJournal(_storage.Object, _lease.Object).TryAcquireAsync(_serverId, CancellationToken.None);
+        Assert.NotNull(owned);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(owned.ReadAsync);
+    }
+
     [Fact]
     public async Task ReadAsync_RejectsUnexpectedSecretFieldsWithoutEchoingTheirValues()
     {

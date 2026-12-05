@@ -121,16 +121,16 @@ internal sealed class CoD4xPluginCredentialRotation(
                     if (stage.Subscription.DisplayName == marker)
                     {
                         EnsureOtherSlotUnchanged(state, stage.Keys);
+                        EnsureCandidateUnchanged(state, stage.Keys);
                         var previous = state.PendingSlot == PluginCredentialSlot.Primary
                             ? state.BaselinePrimarySha256 : state.BaselineSecondarySha256;
-                        if (stage.Keys.Fingerprint(state.PendingSlot) == previous)
+                        if (state.CandidateKeySha256 == previous)
                         {
                             throw new PluginCredentialConflictException("The staging marker did not identify a fresh candidate credential.");
                         }
                         await lease.WriteAsync(state with
                         {
                             Phase = CredentialRotationPhase.Installing,
-                            CandidateKeySha256 = stage.Keys.Fingerprint(state.PendingSlot),
                             LastError = null
                         }, snapshot.ETag).ConfigureAwait(false);
                     }
@@ -143,8 +143,16 @@ internal sealed class CoD4xPluginCredentialRotation(
                         }
                         else
                         {
+                            var candidateKey = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+                            state = state with
+                            {
+                                CandidateKeySha256 = PluginSubscriptionKeys.Fingerprint(candidateKey),
+                                LastError = null
+                            };
+                            await lease.WriteAsync(state, snapshot.ETag).ConfigureAwait(false);
+                            snapshot = await lease.ReadAsync().ConfigureAwait(false);
                             await subscriptions.SetKeyAsync(serverId, state.PendingSlot,
-                                Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)), marker,
+                                candidateKey, marker,
                                 state.ApiManagementETag!, lease.Token).ConfigureAwait(false);
                         }
                     }

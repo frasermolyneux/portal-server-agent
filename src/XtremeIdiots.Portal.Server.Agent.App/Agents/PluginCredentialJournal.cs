@@ -179,7 +179,8 @@ internal class PluginCredentialJournal(BlobServiceClient storage, ILogger<Plugin
             {
                 return false;
             }
-            if (state.Phase >= CredentialRotationPhase.Installing && !IsFingerprint(state.CandidateKeySha256))
+            if ((state.Phase >= CredentialRotationPhase.Installing || state.CandidateKeySha256 is not null) &&
+                !IsFingerprint(state.CandidateKeySha256))
             {
                 return false;
             }

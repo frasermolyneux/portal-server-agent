@@ -76,6 +76,111 @@ public class CoD4xPluginCredentialRotationTests
     }
 
     [Fact]
+    public async Task Rotation_PersistsCandidateFingerprintBeforePatching()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        var checkedFingerprint = false;
+        api.BeforeWrite = (slot, key) =>
+        {
+            Assert.Equal(PluginCredentialSlot.Secondary, slot);
+            Assert.Equal(PluginSubscriptionKeys.Fingerprint(key), journal.State.CandidateKeySha256);
+            Assert.DoesNotContain(key, JsonSerializer.Serialize(journal.State));
+            checkedFingerprint = true;
+        };
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>("No proof."), CancellationToken.None);
+
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.Installing);
+
+        Assert.True(checkedFingerprint);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+    }
+
+    [Fact]
+    public async Task Rotation_ExternallyReplacedStagedKeyIsNotAdopted()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => throw new InvalidOperationException("The substituted key must not be installed."),
+            (_, _) => throw new InvalidOperationException("The substituted key must not be verified."), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.StagePrepared && api.Writes == 1);
+        api.ReplaceKeyExternally(PluginCredentialSlot.Secondary, "external-candidate");
+
+        await Assert.ThrowsAsync<PluginCredentialConflictException>(Tick);
+
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        Assert.Equal(1, api.Writes);
+        Assert.NotNull(journal.State.Conflict);
+    }
+
+    [Fact]
+    public async Task Rotation_InterruptedBeforeStagePatchRegeneratesSafely()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true, FailBeforeNextWrite = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>("No proof."), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.StagePrepared &&
+            journal.State.CandidateKeySha256 is not null && api.Writes == 0);
+        var attemptedFingerprint = journal.State.CandidateKeySha256;
+        var rotationId = journal.State.RotationId;
+
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.WaitingReceipt);
+
+        Assert.Equal(rotationId, journal.State.RotationId);
+        Assert.NotEqual(attemptedFingerprint, journal.State.CandidateKeySha256);
+        Assert.Equal(api.Keys.Fingerprint(PluginCredentialSlot.Secondary), journal.State.CandidateKeySha256);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        Assert.Equal(1, api.Writes);
+    }
+
+    [Fact]
+    public async Task Rotation_LatePreviousStagePatchFailsClosedWithoutRetiringOldKey()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true, FailBeforeNextWrite = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        string? firstCandidate = null;
+        api.BeforeWrite = (slot, key) =>
+        {
+            if (firstCandidate is null)
+            {
+                firstCandidate = key;
+            }
+            else
+            {
+                api.ReplaceKeyExternally(slot, firstCandidate,
+                    ApiManagementPluginSubscriptions.OperationMarker(serverId, journal.State.RotationId, false));
+            }
+        };
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => throw new InvalidOperationException("The delayed candidate must not be installed."),
+            (_, _) => throw new InvalidOperationException("The delayed candidate must not be verified."), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.StagePrepared &&
+            journal.State.CandidateKeySha256 is not null && api.Writes == 0);
+        Assert.NotNull(firstCandidate);
+        var firstFingerprint = journal.State.CandidateKeySha256;
+
+        await Tick();
+        Assert.NotEqual(firstFingerprint, journal.State.CandidateKeySha256);
+        await Assert.ThrowsAsync<PluginCredentialConflictException>(Tick);
+
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        Assert.Equal(firstCandidate, api.Keys.Get(PluginCredentialSlot.Secondary));
+        Assert.Equal(0, api.Writes);
+        Assert.NotNull(journal.State.Conflict);
+    }
+
+    [Fact]
     public async Task Rotation_LostRetirementResponseRecoversWithoutRevokingCandidate()
     {
         var serverId = Guid.NewGuid();
@@ -242,7 +347,9 @@ public class CoD4xPluginCredentialRotationTests
         public int Creates { get; private set; }
         public int Writes { get; private set; }
         public bool FailAfterNextWrite { get; set; }
+        public bool FailBeforeNextWrite { get; set; }
         public bool ConflictNextWrite { get; set; }
+        public Action<PluginCredentialSlot, string>? BeforeWrite { get; set; }
         public PluginSubscriptionKeys Keys { get; set; } = new("original-primary", "original-secondary");
         public Task<PluginSubscription?> GetAsync(Guid _, CancellationToken ct) =>
             Task.FromResult(Exists ? new PluginSubscription($"\"{_etag}\"", _name) : null);
@@ -257,6 +364,12 @@ public class CoD4xPluginCredentialRotationTests
         }
         public Task<bool> SetKeyAsync(Guid _, PluginCredentialSlot slot, string key, string marker, string etag, CancellationToken ct)
         {
+            BeforeWrite?.Invoke(slot, key);
+            if (FailBeforeNextWrite)
+            {
+                FailBeforeNextWrite = false;
+                throw new HttpRequestException("Stage request was interrupted before reaching APIM.");
+            }
             if (ConflictNextWrite)
             {
                 ConflictNextWrite = false;
@@ -279,6 +392,15 @@ public class CoD4xPluginCredentialRotationTests
                 throw new HttpRequestException("Lost APIM response.");
             }
             return Task.FromResult(true);
+        }
+
+        public void ReplaceKeyExternally(PluginCredentialSlot slot, string key, string? marker = null)
+        {
+            Keys = slot == PluginCredentialSlot.Primary
+                ? new PluginSubscriptionKeys(key, Keys.Get(PluginCredentialSlot.Secondary))
+                : new PluginSubscriptionKeys(Keys.Get(PluginCredentialSlot.Primary), key);
+            _name = marker ?? _name;
+            _etag++;
         }
     }
 }

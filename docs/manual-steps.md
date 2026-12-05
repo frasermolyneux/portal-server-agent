@@ -106,8 +106,9 @@ no new settings fields or UI are required.
 When enabled, each explicit install or rollback stages a fresh credential for
 `cod4x-server-{gameServerId}` and regenerates the runtime config, including
 `credentialRotationId`. Even an install of the already-current version reloads
-the plugin and rotates its credential. Retrying the same operation ID reuses the
-same candidate; health polling does not rotate credentials. Targets below 0.5
+the plugin and rotates its credential. Retrying the same operation ID reuses a
+staged candidate; an interruption before staging can regenerate it. Health
+polling does not rotate credentials. Targets below 0.5
 are rejected before APIM or game-server mutation. Publishing an Agent or plugin
 release does not itself queue a game-server installation.
 
@@ -138,9 +139,13 @@ The separate leased journal is `server-locks/credentials/{gameServerId}.json`;
 the existing server lock/playtime outbox payload is unchanged. It contains
 operation IDs, phases, ETags and key fingerprints, not raw keys. Interrupted
 steps resume on subsequent lifecycle ticks while the original request remains
-queued. A lost retirement response is recovered only when the candidate still
-matches, the old key changed, this operation's retirement marker is present,
-and current receipt/endpoint proof passes again.
+queued. Before staging a key, the agent journals its fingerprint; a staged key
+is accepted only if it matches that fingerprint and the untouched key remains
+unchanged. If an earlier interrupted PATCH arrives after a retry has journaled
+a different candidate, the mismatch stops rotation for operator investigation;
+the old key is not retired. A lost retirement response is recovered only when
+the candidate still matches, the old key changed, this operation's retirement
+marker is present, and current receipt/endpoint proof passes again.
 If that request was removed or replaced, recover the original operation
 ID, action and target rather than queueing a different rotation. An observed
 ownership/key conflict stops explicitly and requires operator investigation.
