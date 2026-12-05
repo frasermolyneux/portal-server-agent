@@ -574,6 +574,31 @@ public class GameServerAgentTests
     }
 
     [Fact]
+    public async Task RunAsync_LeaseLossCancelsBlockedStartupPluginOperation()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockServerLock.SetupSequence(l => l.RenewAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true)
+            .ReturnsAsync(false);
+        _mockCoD4xPluginLifecycleService
+            .Setup(s => s.ExecuteAsync(It.IsAny<ServerContext>(), It.IsAny<CancellationToken>()))
+            .Returns(async (ServerContext _, CancellationToken token) =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            });
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+
+        var running = CreateAgent().RunAsync(cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await running.WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.False(cancellation.IsCancellationRequested);
+        _mockServerLock.Verify(l => l.RenewAsync(_testContext.ServerId, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        _mockServerLock.Verify(l => l.ReleaseAsync(_testContext.ServerId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task RunAsync_WithSftpPrivateKey_PassesAuthenticationSettingsToTailer()
     {
         var context = _testContext with

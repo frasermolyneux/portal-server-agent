@@ -79,6 +79,97 @@ Versions below 0.4.0 are deployed without the pair and emit an unguarded warning
 including on rollback; they do not enforce this check. For safety, versions that
 cannot be classified as an older numeric version require a valid endpoint pair.
 
+### Per-server plugin credentials
+
+Credential management is opt-in. Before enabling it, deploy the compatible
+gateway receipt policy, publish a receipt-capable plugin artifact (0.5 or later),
+and assign the Agent's managed identity these APIM subscription actions:
+`Microsoft.ApiManagement/service/subscriptions/read`,
+`Microsoft.ApiManagement/service/subscriptions/write`, and
+`Microsoft.ApiManagement/service/subscriptions/listSecrets/action`.
+No runtime subscription delete or regenerate permission is required.
+
+Set these nonsecret App Configuration keys under
+`XtremeIdiots.Portal.Server.Agent.App:CoD4xPluginCredentials:`:
+
+| Key | Value |
+| --- | --- |
+| `Enabled` | `false` until the coordinated prerequisites and development validation pass |
+| `ApiManagementResourceId` | Full ARM resource ID of the environment's APIM service |
+| `ProductId` | `cod4x-plugin` |
+
+Options are bound at startup: enabling requires an Agent restart/new revision.
+Credentials are never stored in App Configuration or the Repository settings
+document. Existing `cod4xPlugin` operation requests remain the operator surface;
+no new settings fields or UI are required.
+
+When enabled, each explicit install or rollback stages a fresh credential for
+`cod4x-server-{gameServerId}` and regenerates the runtime config, including
+`credentialRotationId`. Even an install of the already-current version reloads
+the plugin and rotates its credential. Retrying the same operation ID reuses a
+staged candidate; an interruption before staging can regenerate it. Health
+polling does not rotate credentials. Targets below 0.5
+are rejected before APIM or game-server mutation. Publishing an Agent or plugin
+release does not itself queue a game-server installation.
+
+New operations validate the artifact path, extension, plugin root and any
+required blob-source metadata before starting rotation. Artifact staging and
+runtime-config validation finish before the current plugin is unloaded.
+Transient staging failures leave an existing rotation pending for retry with
+the same staged credential.
+
+The old dedicated key remains valid until the currently loaded plugin reports
+a v2 receipt for its own accepted ingest request, with the expected server,
+subscription, rotation ID and nonce. The Agent independently verifies the
+HMAC-SHA256 using the staged key and requires `endpointGuard=Matched` and
+outbound I/O allowed. A hash-only/v1 receipt is not accepted. The shared-key MAC
+is not gateway-exclusive attestation. No synthetic Agent ingest probe is used.
+An install can remain Running while waiting for real accepted traffic; initial
+migration never revokes the shared legacy credential.
+
+Running is recorded once; pending ticks do not repeatedly upsert the Repository
+document. Pending phase/error details remain in the journal and operational
+telemetry, so the UI's pending timestamp/reason is not continuously refreshed.
+Terminal updates re-read and merge the latest settings, but the existing
+unversioned whole-document API still permits a concurrent edit after that read
+to be overwritten. This mitigation removes the new hot-loop write exposure;
+it does not claim atomic terminal updates or eliminate the pre-existing race.
+
+Agent-owned runtime/health/rollout presentation updates do not restart the
+server agent. Operator configuration and operation-request changes still do.
+A confirmed unloaded plugin during a pending rotation is restored with the
+same staged credential; an RCON outage or missing receipt alone does not
+trigger reinstallation.
+
+The separate leased journal is `server-locks/credentials/{gameServerId}.json`;
+the existing server lock/playtime outbox payload is unchanged. It contains
+operation IDs, phases, ETags and key fingerprints, not raw keys. Interrupted
+steps resume on subsequent lifecycle ticks while the original request remains
+queued. Before staging a key, the agent journals its fingerprint; a staged key
+is accepted only if it matches that fingerprint and the untouched key remains
+unchanged. If an earlier interrupted PATCH arrives after a retry has journaled
+a different candidate, the mismatch stops rotation for operator investigation;
+the old key is not retired. A lost retirement response is recovered only when
+the candidate still matches, the old key changed, this operation's retirement
+marker is present, and current receipt/endpoint proof passes again.
+If that request was removed or replaced, recover the original operation
+ID, action and target rather than queueing a different rotation. An observed
+ownership/key conflict stops explicitly and requires operator investigation.
+Do not delete the journal or revoke keys to force progress: an existing
+subscription without a matching journal is refused to protect its unknown
+active credential. A migrated server also refuses shared-key fallback when
+credential management is disabled; queued operations remain pending and resume
+with the same ID when management is re-enabled.
+
+Absent subscriptions are provisioned automatically with a keyless PUT under
+the journal lease; subsequent key changes use concrete ETag-conditional,
+single-slot PATCH requests. APIM does not provide usable conditional creation:
+a late PUT can preserve keys yet overwrite operational metadata if a privileged
+external operator creates or edits the same subscription concurrently. Avoid
+manual APIM edits during provisioning/rotation. Observed conflicts fail closed;
+the journal lease does not fence external administrators, and this residual
+rare provisioning race is not claimed to be eliminated.
+
 ### Rules trigger identity
 
 The agent emits a distinct observation ID for each parsed connect or IP-resolution event and uses it in the Service Bus message ID. An IP-resolution retry retains its ID and original observation time while the same player and connection remain tracked; a continuity reset invalidates that pending identity. Other messages use a fresh message ID per send. Log joins and individually identified RCON players receive a best-effort connection ID, reused for matching IP and status observations and replaced on an observed disconnect or slot occupant change. A partial roster does not establish that missing players have disconnected. Map transitions preserve matching tracked IDs; a transport or publishing continuity failure resets them.

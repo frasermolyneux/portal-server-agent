@@ -45,7 +45,6 @@ public sealed class GameServerAgent
     private long _sequenceId;
     private DateTime _lastOffsetSave = DateTime.MinValue;
     private DateTime _lastStatusPublish = DateTime.MinValue;
-    private DateTime _lastLeaseRenew = DateTime.MinValue;
     private DateTime _lastRconSync = DateTime.MinValue;
     private DateTime _lastPluginLifecycleCheck = DateTime.MinValue;
     private DateTime _lastBanFileCheck = DateTime.MinValue;
@@ -160,8 +159,12 @@ public sealed class GameServerAgent
             return;
         }
 
+        using var leaseCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var leaseRenewal = RenewServerLeaseAsync(leaseCancellation);
+        ct = leaseCancellation.Token;
         try
         {
+            ct.ThrowIfCancellationRequested();
             // 1. Load saved offset
             var savedOffset = await _offsetStore.GetOffsetAsync(_context.ServerId, ct);
             long? startOffset = savedOffset is not null && savedOffset.FilePath == _context.LogFilePath
@@ -302,17 +305,6 @@ public sealed class GameServerAgent
                         }
                     }
 
-                    // Periodic lease renewal (every 15s)
-                    if (DateTime.UtcNow - _lastLeaseRenew > LeaseRenewInterval)
-                    {
-                        if (!await _serverLock.RenewAsync(_context.ServerId, ct))
-                        {
-                            _logger.LogWarning("[{Title}] Lost lease — stopping agent", _context.Title);
-                            break;
-                        }
-                        _lastLeaseRenew = DateTime.UtcNow;
-                    }
-
                     if (_tailer.LastPollReachedEnd && _identityBaselinePending &&
                         !IsCod4xPluginSourceEnabledForCurrentServer() &&
                         DateTime.UtcNow - _lastIdentityBaselineAttempt >= IdentityBaselineMinimumInterval)
@@ -400,6 +392,8 @@ public sealed class GameServerAgent
         }
         finally
         {
+            await leaseCancellation.CancelAsync();
+            await leaseRenewal;
             // Save offset on shutdown with a 5-second timeout
             using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await SaveOffsetAsync(shutdownCts.Token);
@@ -425,6 +419,34 @@ public sealed class GameServerAgent
             await _serverLock.ReleaseAsync(_context.ServerId, CancellationToken.None);
 
             _logger.LogInformation("[{Title}] Agent stopped for server {ServerId}", _context.Title, _context.ServerId);
+        }
+    }
+
+    private async Task RenewServerLeaseAsync(CancellationTokenSource leaseCancellation)
+    {
+        try
+        {
+            while (!leaseCancellation.IsCancellationRequested)
+            {
+                using var renewalCancellation = CancellationTokenSource.CreateLinkedTokenSource(leaseCancellation.Token);
+                renewalCancellation.CancelAfter(TimeSpan.FromSeconds(5));
+                if (!await _serverLock.RenewAsync(_context.ServerId, renewalCancellation.Token).ConfigureAwait(false))
+                {
+                    _logger.LogWarning("[{Title}] Lost lease - cancelling agent operations", _context.Title);
+                    await leaseCancellation.CancelAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                await Task.Delay(LeaseRenewInterval, leaseCancellation.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (leaseCancellation.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[{Title}] Lease renewal failed - cancelling agent operations", _context.Title);
+            await leaseCancellation.CancelAsync().ConfigureAwait(false);
         }
     }
 
