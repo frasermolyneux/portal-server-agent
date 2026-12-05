@@ -2273,7 +2273,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         if (!IsPathUnderRoot(artifactPath, trustedRootPath))
         {
-            error = $"Operation request artifactPath '{artifactPath}' is outside trusted plugin artifact root '{trustedRootPath}'.";
+            error = "Operation request artifactPath is outside trusted plugin artifact root.";
             return false;
         }
 

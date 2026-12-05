@@ -2526,6 +2526,8 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             Assert.NotNull(final.RuntimeState);
             Assert.Equal(Cod4xPluginOperationStatus.Failed, final.RuntimeState!.LastOperationStatus);
             Assert.Contains("outside trusted plugin artifact root", final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(TrustedArtifactRoot, final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(outsideArtifactPath, final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
 
             _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
             _mockCoD4xRconApi.Verify(x => x.LoadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
