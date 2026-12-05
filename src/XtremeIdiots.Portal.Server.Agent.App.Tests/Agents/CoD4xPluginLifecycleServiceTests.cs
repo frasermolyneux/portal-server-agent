@@ -106,7 +106,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             .ReturnsAsync(SuccessResult("portal-cod4x-plugin version 1.2.3"));
 
         _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(SuccessResult(RulesHealth("1.2.3")));
+            .ReturnsAsync(SuccessResult(GuardedRulesHealth("1.2.3")));
 
         _mockRemoteFileClient.Setup(x => x.UploadAsync(
             It.IsAny<Stream>(),
@@ -389,7 +389,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(SuccessResult($"portal-cod4x-plugin version {targetVersion}"));
             _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(SuccessResult(RulesHealth(targetVersion)));
+                .ReturnsAsync(SuccessResult(GuardedRulesHealth(targetVersion)));
             UpsertConfigurationDto? finalPayload = null;
             _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
                     _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
@@ -921,6 +921,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
     [Theory]
     [InlineData(" 74.91.116.93 ", 1, "74.91.116.93", "0.4.0")]
     [InlineData("192.0.2.1", 65535, "192.0.2.1", "1.2.3")]
+    [InlineData("74.91.116.93", 28960, "74.91.116.93", "v0.4.1")]
     public async Task ExecuteAsync_InstallRequest_ProjectsExpectedPairFromPortalEndpoint(
         string hostname, int expectedPort, string expectedIp, string version)
     {
@@ -948,7 +949,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(SuccessResult($"portal-cod4x-plugin version {version}"));
             _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(SuccessResult(RulesHealth(version)));
+                .ReturnsAsync(SuccessResult(GuardedRulesHealth(version, bindIp: expectedIp, port: expectedPort)));
             string? uploadedConfig = null;
             _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .Callback<Stream, string, CancellationToken>((content, path, _) =>
@@ -2669,7 +2670,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
                     It.IsAny<CancellationToken>()))
                 .ReturnsAsync(SuccessResult("portal-cod4x-plugin version 1.0.0"));
             _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(SuccessResult(RulesHealth("1.0.0")));
+                .ReturnsAsync(SuccessResult(GuardedRulesHealth("1.0.0")));
 
             var persistedPayloads = new List<UpsertConfigurationDto>();
             _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
@@ -2793,6 +2794,94 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         _mockCoD4xRconApi.Verify(x => x.PortalPluginHealth(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("Portal CoD4x plugin skeleton (v0.4.1)")]
+    [InlineData("Portal CoD4x plugin skeleton (0.4.1)")]
+    public async Task ExecuteAsync_AlreadyOnGuardedTarget_AcceptsReportedVersionWithOrWithoutPrefix(string pluginInfo)
+    {
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.4.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "op-install-guarded-exact-version",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.4.1"
+            }
+        };
+        SetupConfiguration(settings);
+        _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult(pluginInfo));
+        _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.4.1")));
+        var persistedPayloads = new List<UpsertConfigurationDto>();
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+        await CreateService().ExecuteAsync(CreateContext(), CancellationToken.None);
+
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, DeserializeSettings(persistedPayloads[^1].Configuration).RuntimeState!.LastOperationStatus);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_InstallOnUnguardedCurrentVersion_RegeneratesGuardedConfig()
+    {
+        var artifactPath = CreateTemporaryArtifact(".so");
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.4.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "op-install-guarded-current",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.4.1",
+                ExtensionData = CreateExtensionData("artifactPath", artifactPath)
+            }
+        };
+        try
+        {
+            SetupConfiguration(settings);
+            _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult("Portal CoD4x plugin skeleton (v0.4.1)"));
+            _mockCoD4xRconApi.SetupSequence(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.4.1", "Unguarded", "false")))
+                .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.4.1")));
+            string? uploadedConfig = null;
+            _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Callback<Stream, string, CancellationToken>((content, path, _) =>
+                {
+                    if (path == "/portal-cod4x-plugin.config.json")
+                    {
+                        using var reader = new StreamReader(content, Encoding.UTF8, leaveOpen: true);
+                        uploadedConfig = reader.ReadToEnd();
+                    }
+                }).Returns(Task.CompletedTask);
+            var persistedPayloads = new List<UpsertConfigurationDto>();
+            _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                    _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+                .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+            await CreateService().ExecuteAsync(CreateContext(), CancellationToken.None);
+
+            Assert.Equal(Cod4xPluginOperationStatus.Succeeded, DeserializeSettings(persistedPayloads[^1].Configuration).RuntimeState!.LastOperationStatus);
+            Assert.NotNull(uploadedConfig);
+            using var config = JsonDocument.Parse(uploadedConfig);
+            Assert.Equal("192.0.2.1", config.RootElement.GetProperty("expectedBindIp").GetString());
+            Assert.Equal(28960, config.RootElement.GetProperty("expectedListenPort").GetInt32());
+            _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Once);
+        }
+        finally
+        {
+            TryDeleteFile(artifactPath);
+        }
+    }
+
     [Fact]
     public void RulesHealth_ActualLegacyOutputDoesNotProveRulesSupport()
     {
@@ -2807,24 +2896,37 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
              portalpluginhealthEnabled=true portalpluginhealthMinPower=98
             """;
 
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(output, "0.2.35", _serverId));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(output, "0.2.35", CreateContext()));
     }
 
     [Fact]
     public void RulesHealth_RequiresExactRuntimeAndCapabilities()
     {
         var good = RulesHealth("0.3.0");
-        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "0.3.0", _serverId));
-        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "v0.3.0", _serverId));
-        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good + " other=1 other=2", "0.3.0", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(null, "0.3.0", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth("pluginVersion=0.3.0", "0.3.0", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "0.3.1", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "0.3.0", Guid.NewGuid()));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace("loadedConfig=true", "loadedConfig=false"), "0.3.0", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace("rulesProtocolVersion=1", "rulesProtocolVersion=2"), "0.3.0", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace(",cod4x.chat.private", ""), "0.3.0", _serverId));
-        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good + " rulesProtocolVersion=1", "0.3.0", _serverId));
+        var context = CreateContext();
+        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "0.3.0", context));
+        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "v0.3.0", context));
+        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good + " other=1 other=2", "0.3.0", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(null, "0.3.0", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth("pluginVersion=0.3.0", "0.3.0", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "0.3.1", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "0.3.0", context with { ServerId = Guid.NewGuid() }));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace("loadedConfig=true", "loadedConfig=false"), "0.3.0", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace("rulesProtocolVersion=1", "rulesProtocolVersion=2"), "0.3.0", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace(",cod4x.chat.private", ""), "0.3.0", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good + " rulesProtocolVersion=1", "0.3.0", context));
+    }
+
+    [Fact]
+    public void RulesHealth_GuardedVersionRequiresCompleteUnambiguousEndpointStatus()
+    {
+        var context = CreateContext();
+        var good = GuardedRulesHealth("0.4.1");
+
+        Assert.Null(CoD4xPluginLifecycleService.ValidateRulesHealth(good, "v0.4.1", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(RulesHealth("0.4.1"), "v0.4.1", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good + " endpointGuard=Matched", "v0.4.1", context));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateRulesHealth(good.Replace("expectedListenPort=28960", "expectedListenPort=invalid"), "v0.4.1", context));
     }
 
     [Fact]
@@ -2870,8 +2972,65 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("Mismatch", "true", "true", "192.0.2.1", 28960)]
+    [InlineData("Unverifiable", "true", "true", "192.0.2.1", 28960)]
+    [InlineData("Unguarded", "false", "false", "192.0.2.1", 28960)]
+    [InlineData("Matched", "true", "true", "192.0.2.1", 28960)]
+    [InlineData("Matched", "true", "false", "192.0.2.2", 28960)]
+    [InlineData("Matched", "true", "false", "192.0.2.1", 28961)]
+    public async Task ExecuteAsync_InstallWithUnverifiedEndpointGuard_DoesNotReportSuccess(
+        string guard, string configured, string blocked, string bindIp, int port)
+    {
+        var artifactPath = CreateTemporaryArtifact(".so");
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "0.3.5" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "op-install-endpoint-health",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.4.1",
+                ExtensionData = CreateExtensionData("artifactPath", artifactPath)
+            }
+        };
+        try
+        {
+            SetupConfiguration(settings);
+            _mockCoD4xRconApi.Setup(x => x.PluginInfo(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult("Portal CoD4x plugin skeleton (v0.4.1)"));
+            _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(_serverId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.4.1", guard, configured, blocked, bindIp, port)));
+            var persistedPayloads = new List<UpsertConfigurationDto>();
+            _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(
+                    _serverId, Cod4xPluginSettingsConstants.Namespace, It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => persistedPayloads.Add(dto))
+                .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+
+            await CreateService().ExecuteAsync(CreateContext(), CancellationToken.None);
+
+            var final = DeserializeSettings(persistedPayloads[^1].Configuration);
+            Assert.Equal(Cod4xPluginOperationStatus.Failed, final.RuntimeState!.LastOperationStatus);
+            Assert.Contains("endpoint guard", final.RuntimeState.LastError);
+        }
+        finally
+        {
+            TryDeleteFile(artifactPath);
+        }
+    }
+
     private string RulesHealth(string version) =>
-        $"pluginVersion={version} loadedConfig=true gameServerId={_serverId:D} rulesProtocolVersion=1 nativeCapabilities=cod4x.player.drop,cod4x.chat.public,cod4x.chat.private";
+        $"pluginVersion={version.TrimStart('v', 'V')} loadedConfig=true gameServerId={_serverId:D} rulesProtocolVersion=1 nativeCapabilities=cod4x.player.drop,cod4x.chat.public,cod4x.chat.private";
+
+    private string GuardedRulesHealth(
+        string version,
+        string guard = "Matched",
+        string configured = "true",
+        string blocked = "false",
+        string bindIp = "192.0.2.1",
+        int port = 28960) =>
+        $"{RulesHealth(version)} endpointGuard={guard} endpointGuardConfigured={configured} outboundBlocked={blocked} expectedBindIp=\"{bindIp}\" expectedListenPort={port}";
 
     [Fact]
     public async Task ExecuteAsync_InstallWithEmptyPluginInfo_SetsFailedState()

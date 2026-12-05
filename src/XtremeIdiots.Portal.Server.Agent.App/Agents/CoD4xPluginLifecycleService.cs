@@ -767,7 +767,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         CancellationToken ct)
     {
         var (_, health) = await ProbePluginStateAsync(context, coD4xRconApi, expectedVersion, ct).ConfigureAwait(false);
-        if (!health.IsSuccess || !RequiresRulesHealth(expectedVersion))
+        if (!health.IsSuccess || (!RequiresRulesHealth(expectedVersion) && !RequiresEndpointGuard(expectedVersion)))
         {
             return health;
         }
@@ -779,7 +779,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         }
 
         var output = result.Result?.Data;
-        var error = ValidateRulesHealth(output, expectedVersion, context.ServerId);
+        var error = ValidateRulesHealth(output, expectedVersion, context);
         return error is null
             ? PluginHealthResult.Success(details: Truncate(output, Cod4xPluginSettingsConstants.MaxLastErrorLength))
             : PluginHealthResult.Failure(error, details: Truncate(output, Cod4xPluginSettingsConstants.MaxLastErrorLength));
@@ -795,7 +795,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             (major > 0 || minor >= 3);
     }
 
-    internal static string? ValidateRulesHealth(string? output, string expectedVersion, Guid serverId)
+    internal static string? ValidateRulesHealth(string? output, string expectedVersion, ServerContext context)
     {
         if (string.IsNullOrWhiteSpace(output))
         {
@@ -816,7 +816,12 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 !name.Equals("loadedConfig", StringComparison.OrdinalIgnoreCase) &&
                 !name.Equals("gameServerId", StringComparison.OrdinalIgnoreCase) &&
                 !name.Equals("rulesProtocolVersion", StringComparison.OrdinalIgnoreCase) &&
-                !name.Equals("nativeCapabilities", StringComparison.OrdinalIgnoreCase))
+                !name.Equals("nativeCapabilities", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("endpointGuard", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("endpointGuardConfigured", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("outboundBlocked", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("expectedBindIp", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("expectedListenPort", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -827,15 +832,13 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             }
         }
 
-        var bareExpectedVersion = expectedVersion.StartsWith('v') || expectedVersion.StartsWith('V')
-            ? expectedVersion[1..]
-            : expectedVersion;
+        var bareExpectedVersion = StripVersionPrefix(expectedVersion);
         if (!fields.TryGetValue("pluginVersion", out var version) ||
             !string.Equals(version, bareExpectedVersion, StringComparison.OrdinalIgnoreCase) ||
             !fields.TryGetValue("loadedConfig", out var loadedConfig) ||
             !string.Equals(loadedConfig, "true", StringComparison.OrdinalIgnoreCase) ||
             !fields.TryGetValue("gameServerId", out var reportedServerId) ||
-            !Guid.TryParse(reportedServerId, out var parsedServerId) || parsedServerId != serverId ||
+            !Guid.TryParse(reportedServerId, out var parsedServerId) || parsedServerId != context.ServerId ||
             !fields.TryGetValue("rulesProtocolVersion", out var protocol) || protocol != "1" ||
             !fields.TryGetValue("nativeCapabilities", out var capabilities))
         {
@@ -844,10 +847,43 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         var reportedCapabilities = capabilities.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToHashSet(StringComparer.Ordinal);
-        return reportedCapabilities.IsSupersetOf(["cod4x.player.drop", "cod4x.chat.public", "cod4x.chat.private"])
-            ? null
-            : "portalpluginhealth did not report the required native capabilities.";
+        if (!reportedCapabilities.IsSupersetOf(["cod4x.player.drop", "cod4x.chat.public", "cod4x.chat.private"]))
+        {
+            return "portalpluginhealth did not report the required native capabilities.";
+        }
+
+        if (!RequiresEndpointGuard(expectedVersion))
+        {
+            return null;
+        }
+
+        if (!TryResolveExpectedEndpoint(context, out var expectedPort, out var expectedBindIp, out var endpointError))
+        {
+            return endpointError;
+        }
+
+        if (!fields.TryGetValue("endpointGuard", out var guard) ||
+            !string.Equals(guard, "Matched", StringComparison.OrdinalIgnoreCase) ||
+            !fields.TryGetValue("endpointGuardConfigured", out var configured) ||
+            !string.Equals(configured, "true", StringComparison.OrdinalIgnoreCase) ||
+            !fields.TryGetValue("outboundBlocked", out var blocked) ||
+            !string.Equals(blocked, "false", StringComparison.OrdinalIgnoreCase) ||
+            !fields.TryGetValue("expectedBindIp", out var bindIp) ||
+            !string.Equals(bindIp, $"\"{expectedBindIp}\"", StringComparison.Ordinal) ||
+            !fields.TryGetValue("expectedListenPort", out var port) ||
+            !int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out var parsedPort) ||
+            parsedPort != expectedPort)
+        {
+            return "portalpluginhealth did not confirm a matched endpoint guard for the Portal IP and query port with Portal I/O allowed.";
+        }
+
+        return null;
     }
+
+    private static string StripVersionPrefix(string version) =>
+        version.Length > 1 && (version[0] is 'v' or 'V') && char.IsAsciiDigit(version[1])
+            ? version[1..]
+            : version;
 
     /// <summary>
     /// Probes the loaded-plugin state via the <c>pluginInfo</c> RCON command, distinguishing a
@@ -878,7 +914,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             return (PluginProbeState.Drifted, PluginHealthResult.Failure("Plugin health check did not return plugin info output."));
         }
 
-        var versionPattern = $@"(?<![\p{{L}}\p{{N}}._-])v?{Regex.Escape(expectedVersion)}(?![\p{{L}}\p{{N}}._-])";
+        var versionPattern = $@"(?<![\p{{L}}\p{{N}}._-])v?{Regex.Escape(StripVersionPrefix(expectedVersion))}(?![\p{{L}}\p{{N}}._-])";
         if (!Regex.IsMatch(pluginInfo, versionPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1)))
         {
             return (

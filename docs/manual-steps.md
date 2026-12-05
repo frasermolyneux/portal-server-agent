@@ -58,7 +58,10 @@ and query port match the running server's `net_ip` and `net_port`. The Portal
 hostname must be a concrete, non-loopback unicast IPv4 literal; DNS names, wildcard
 addresses and IPv6 are not supported by this guard. The agent does not resolve DNS
 or translate public/NAT endpoints to local binds. Invalid endpoint input fails the
-guarded operation before unloading, loading or uploading to the target.
+guarded operation before unloading, loading or uploading to the target. For a
+guarded operation to succeed, `portalpluginhealth` must also report the Portal
+endpoint, `endpointGuard=Matched`, `endpointGuardConfigured=true`, and
+`outboundBlocked=false`.
 
 This is an accidental-copy check for statically bound servers, not cryptographic
 identity. Copies that retain the same cvars, or a deliberately modified plugin,
@@ -66,9 +69,11 @@ are outside its protection.
 
 Deploying the agent does not retrofit existing plugin config files. A
 user-initiated install of a new version regenerates the config; requesting the
-already-current healthy version skips regeneration. Existing configs with neither
-expected key retain legacy behavior, and older plugin versions ignore the added
-keys. No additional Portal settings fields are required.
+already-current version skips regeneration only when it is healthy and its guard
+matches the Portal endpoint. Requesting an install of an unguarded or mismatched
+current version regenerates its config. Existing configs with neither expected
+key retain legacy behavior until such an install, and older plugin versions ignore
+the added keys. No additional Portal settings fields are required.
 
 Versions below 0.4.0 are deployed without the pair and emit an unguarded warning,
 including on rollback; they do not enforce this check. For safety, versions that
