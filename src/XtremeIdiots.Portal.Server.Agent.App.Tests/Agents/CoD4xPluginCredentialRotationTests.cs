@@ -80,23 +80,11 @@ public class CoD4xPluginCredentialRotationTests
     {
         var serverId = Guid.NewGuid();
         var api = new Subscriptions(serverId) { Exists = true };
-        var journal = new Journal(serverId)
-        {
-            State = new PluginCredentialState
-            {
-                ServerId = serverId,
-                OperationId = "previous",
-                RotationId = Guid.NewGuid(),
-                TargetVersion = "v0.5.1",
-                Phase = CredentialRotationPhase.Complete,
-                ActiveSlot = PluginCredentialSlot.Primary,
-                ActiveKeySha256 = api.Keys.Fingerprint(PluginCredentialSlot.Primary)
-            }
-        };
+        var journal = CreateActiveJournal(serverId, api);
         var service = Create(journal, api);
         Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
             (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>(null), CancellationToken.None);
-        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.RetirePrepared);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.WaitingReceipt);
         var candidate = api.Keys.Get(PluginCredentialSlot.Secondary);
         api.FailAfterNextWrite = true;
 
@@ -106,6 +94,55 @@ public class CoD4xPluginCredentialRotationTests
         Assert.Equal(2, api.Writes);
         Assert.Equal(candidate, api.Keys.Get(PluginCredentialSlot.Secondary));
         Assert.Equal(PluginCredentialSlot.Secondary, journal.State.ActiveSlot);
+    }
+
+    [Fact]
+    public async Task Rotation_StaleRetirementETagKeepsBothKeysAndRetriesOnlyAfterFreshProof()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        var proof = true;
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult<string?>(null),
+            (_, _) => Task.FromResult(proof ? null : "Proof is unavailable."), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.WaitingReceipt);
+        var candidate = api.Keys.Get(PluginCredentialSlot.Secondary);
+        api.ConflictNextWrite = true;
+
+        Assert.Equal(PluginCredentialRotationResult.Pending, await Tick());
+        Assert.Equal(1, api.Writes);
+        Assert.Equal("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+        proof = false;
+        await Tick();
+        Assert.Equal(1, api.Writes);
+        proof = true;
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.Complete);
+
+        Assert.Equal(2, api.Writes);
+        Assert.Equal(candidate, api.Keys.Get(PluginCredentialSlot.Secondary));
+        Assert.NotEqual("original-primary", api.Keys.Get(PluginCredentialSlot.Primary));
+    }
+
+    [Fact]
+    public async Task Rotation_UnmarkedOldKeyChangeCannotMasqueradeAsRecoveredRetirement()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId) { Exists = true };
+        var journal = CreateActiveJournal(serverId, api);
+        var service = Create(journal, api);
+        Task<PluginCredentialRotationResult> Tick() => service.ExecuteAsync(serverId, "next", "v0.5.1",
+            (_, _) => Task.FromResult<string?>(null), (_, _) => Task.FromResult<string?>(null), CancellationToken.None);
+        await UntilAsync(Tick, () => journal.State.Phase == CredentialRotationPhase.WaitingReceipt);
+        var candidate = api.Keys.Get(PluginCredentialSlot.Secondary);
+        api.Keys = new PluginSubscriptionKeys("external-update", candidate);
+
+        await Assert.ThrowsAsync<PluginCredentialConflictException>(Tick);
+
+        Assert.Equal(1, api.Writes);
+        Assert.Equal(candidate, api.Keys.Get(PluginCredentialSlot.Secondary));
+        Assert.NotEqual(CredentialRotationPhase.Complete, journal.State.Phase);
     }
 
     [Fact]
@@ -151,6 +188,25 @@ public class CoD4xPluginCredentialRotationTests
     private static CoD4xPluginCredentialRotation Create(Journal journal, Subscriptions api) =>
         new(new CoD4xPluginCredentialOptions { Enabled = true }, journal, api, NullLogger<CoD4xPluginCredentialRotation>.Instance);
 
+    private static Journal CreateActiveJournal(Guid serverId, Subscriptions api) =>
+        new(serverId)
+        {
+            State = new PluginCredentialState
+            {
+                ServerId = serverId,
+                OperationId = "previous",
+                RotationId = Guid.NewGuid(),
+                TargetVersion = "v0.5.1",
+                Phase = CredentialRotationPhase.Complete,
+                ActiveSlot = PluginCredentialSlot.Primary,
+                PendingSlot = PluginCredentialSlot.Primary,
+                ActiveKeySha256 = api.Keys.Fingerprint(PluginCredentialSlot.Primary),
+                CandidateKeySha256 = api.Keys.Fingerprint(PluginCredentialSlot.Primary),
+                BaselinePrimarySha256 = api.Keys.Fingerprint(PluginCredentialSlot.Primary),
+                BaselineSecondarySha256 = api.Keys.Fingerprint(PluginCredentialSlot.Secondary)
+            }
+        };
+
     private static async Task UntilAsync(Func<Task<PluginCredentialRotationResult>> tick, Func<bool> done)
     {
         for (var i = 0; i < 16 && !done(); i++)
@@ -186,6 +242,7 @@ public class CoD4xPluginCredentialRotationTests
         public int Creates { get; private set; }
         public int Writes { get; private set; }
         public bool FailAfterNextWrite { get; set; }
+        public bool ConflictNextWrite { get; set; }
         public PluginSubscriptionKeys Keys { get; set; } = new("original-primary", "original-secondary");
         public Task<PluginSubscription?> GetAsync(Guid _, CancellationToken ct) =>
             Task.FromResult(Exists ? new PluginSubscription($"\"{_etag}\"", _name) : null);
@@ -200,6 +257,12 @@ public class CoD4xPluginCredentialRotationTests
         }
         public Task<bool> SetKeyAsync(Guid _, PluginCredentialSlot slot, string key, string marker, string etag, CancellationToken ct)
         {
+            if (ConflictNextWrite)
+            {
+                ConflictNextWrite = false;
+                _etag++;
+                return Task.FromResult(false);
+            }
             if (etag != $"\"{_etag}\"")
             {
                 return Task.FromResult(false);

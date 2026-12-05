@@ -85,7 +85,6 @@ internal sealed class CoD4xPluginCredentialRotation(
         {
             switch (state.Phase)
             {
-                case CredentialRotationPhase.Prepared:
                 case CredentialRotationPhase.Provisioning:
                     var existing = await subscriptions.GetAsync(serverId, lease.Token).ConfigureAwait(false);
                     if (existing is null)
@@ -94,19 +93,11 @@ internal sealed class CoD4xPluginCredentialRotation(
                         {
                             throw new PluginCredentialConflictException("An active server subscription disappeared; automatic recreation is unsafe.");
                         }
-                        if (state.Phase == CredentialRotationPhase.Prepared)
-                        {
-                            await lease.WriteAsync(state with { Phase = CredentialRotationPhase.Provisioning }, snapshot.ETag).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            await subscriptions.CreateAsync(serverId, state.RotationId, lease.Token).ConfigureAwait(false);
-                        }
+                        await subscriptions.CreateAsync(serverId, state.RotationId, lease.Token).ConfigureAwait(false);
                         return PluginCredentialRotationResult.Pending;
                     }
                     if (state.ActiveSlot is null &&
-                        (state.Phase != CredentialRotationPhase.Provisioning ||
-                         existing.DisplayName != ApiManagementPluginSubscriptions.BootstrapMarker(serverId, state.RotationId)))
+                        existing.DisplayName != ApiManagementPluginSubscriptions.BootstrapMarker(serverId, state.RotationId))
                     {
                         throw new PluginCredentialConflictException("An existing subscription has no matching credential journal; explicit recovery is required.");
                     }
@@ -138,7 +129,7 @@ internal sealed class CoD4xPluginCredentialRotation(
                         }
                         await lease.WriteAsync(state with
                         {
-                            Phase = CredentialRotationPhase.Staged,
+                            Phase = CredentialRotationPhase.Installing,
                             CandidateKeySha256 = stage.Keys.Fingerprint(state.PendingSlot),
                             LastError = null
                         }, snapshot.ETag).ConfigureAwait(false);
@@ -157,10 +148,6 @@ internal sealed class CoD4xPluginCredentialRotation(
                                 state.ApiManagementETag!, lease.Token).ConfigureAwait(false);
                         }
                     }
-                    return PluginCredentialRotationResult.Pending;
-
-                case CredentialRotationPhase.Staged:
-                    await lease.WriteAsync(state with { Phase = CredentialRotationPhase.Installing }, snapshot.ETag).ConfigureAwait(false);
                     return PluginCredentialRotationResult.Pending;
 
                 case CredentialRotationPhase.Installing:
@@ -193,41 +180,17 @@ internal sealed class CoD4xPluginCredentialRotation(
                     }
                     if (accepted.Keys.Fingerprint(state.ActiveSlot.Value) != state.ActiveKeySha256)
                     {
-                        throw new PluginCredentialConflictException("The old credential changed before accepted-request proof was recorded.");
-                    }
-                    await lease.WriteAsync(state with
-                    {
-                        Phase = CredentialRotationPhase.RetirePrepared,
-                        ApiManagementETag = accepted.Subscription.ETag,
-                        LastError = null
-                    }, snapshot.ETag).ConfigureAwait(false);
-                    return PluginCredentialRotationResult.Pending;
-
-                case CredentialRotationPhase.RetirePrepared:
-                    var retiring = await ReadStableAsync(serverId, lease.Token).ConfigureAwait(false);
-                    EnsureCandidateUnchanged(state, retiring.Keys);
-                    var proofError = await verifyReceipt(
-                        new PluginCredentialCandidate(retiring.Keys.Get(state.PendingSlot), state.RotationId), lease.Token).ConfigureAwait(false);
-                    if (proofError is not null)
-                    {
-                        await lease.WriteAsync(state with { LastError = proofError[..Math.Min(proofError.Length, 512)] }, snapshot.ETag).ConfigureAwait(false);
-                    }
-                    else if (retiring.Keys.Fingerprint(state.ActiveSlot!.Value) != state.ActiveKeySha256)
-                    {
+                        if (accepted.Subscription.DisplayName != ApiManagementPluginSubscriptions.OperationMarker(serverId, state.RotationId, true))
+                        {
+                            throw new PluginCredentialConflictException("The old credential changed without a matching retirement marker.");
+                        }
                         await CompleteAsync(lease, snapshot).ConfigureAwait(false);
                         return PluginCredentialRotationResult.Complete;
                     }
-                    else if (retiring.Subscription.ETag != state.ApiManagementETag)
-                    {
-                        await lease.WriteAsync(state with { ApiManagementETag = retiring.Subscription.ETag }, snapshot.ETag).ConfigureAwait(false);
-                    }
-                    else
-                    {
-                        await subscriptions.SetKeyAsync(serverId, state.ActiveSlot.Value,
-                            Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)),
-                            ApiManagementPluginSubscriptions.OperationMarker(serverId, state.RotationId, true),
-                            state.ApiManagementETag!, lease.Token).ConfigureAwait(false);
-                    }
+                    await subscriptions.SetKeyAsync(serverId, state.ActiveSlot.Value,
+                        Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)),
+                        ApiManagementPluginSubscriptions.OperationMarker(serverId, state.RotationId, true),
+                        accepted.Subscription.ETag, lease.Token).ConfigureAwait(false);
                     return PluginCredentialRotationResult.Pending;
 
                 case CredentialRotationPhase.Complete:

@@ -590,7 +590,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         {
             return ActionResult.Failure("Credential rotation requires a valid agent name and registered IPv4/query-port endpoint.");
         }
-        if (!TryEvaluateRolloutDecision(request, out _, out var rolloutError))
+        if (!TryEvaluateRolloutDecision(request, out var rolloutDecision, out var rolloutError))
         {
             return ActionResult.Failure(rolloutError);
         }
@@ -609,6 +609,14 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 async (candidate, token) =>
                 {
                     var (probe, health) = await ProbePluginStateAsync(context, coD4xRconApi, targetVersion, token).ConfigureAwait(false);
+                    if (probe == PluginProbeState.Drifted)
+                    {
+                        _logger.LogWarning("[{Title}] Plugin drift during credential rotation; restoring the staged installation", context.Title);
+                        installed = await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, candidate, token).ConfigureAwait(false);
+                        return pendingError = installed.IsSuccess
+                            ? "Plugin recovered with the staged credential; waiting for a new accepted-request receipt."
+                            : installed.ErrorMessage ?? "Plugin recovery failed.";
+                    }
                     if (probe != PluginProbeState.Healthy)
                     {
                         return pendingError = health.ErrorMessage ?? "The expected plugin is not loaded.";
@@ -622,7 +630,8 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 }, ct).ConfigureAwait(false);
 
             return result == PluginCredentialRotationResult.Complete
-                ? ActionResult.Success(targetVersion, healthStatus: "healthy", reportedVersion: targetVersion)
+                ? ActionResult.Success(targetVersion, healthStatus: "healthy", reportedVersion: targetVersion,
+                    rolloutStage: rolloutDecision.Stage, rolloutGatePassed: rolloutDecision.GatePassed)
                 : ActionResult.Pending(pendingError ?? "Credential rotation is in progress; the current credential remains valid.");
         }
         catch (PluginCredentialConflictException ex)
@@ -2054,7 +2063,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
             latest.OperationRequest = null;
         }
         IDictionary<string, JsonElement>? source = settings.ExtensionData;
-        foreach (var key in new[] { ExtensionKeyHealthReport, ExtensionKeyRolloutEvaluation })
+        foreach (var key in new[] { ExtensionKeyHealthReport, ExtensionKeyRolloutEvaluation, ExtensionKeyRollout, ExtensionKeyHealthReportChannel })
         {
             if (TryGetElementFromDictionary(source, key, out var value))
             {

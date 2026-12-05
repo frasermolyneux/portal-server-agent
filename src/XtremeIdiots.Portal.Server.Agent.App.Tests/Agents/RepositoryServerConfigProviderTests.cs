@@ -1120,6 +1120,50 @@ public class RepositoryServerConfigProviderTests
         Assert.Null(provider.Inventory);
     }
 
+    [Theory]
+    [InlineData("runtimeState")]
+    [InlineData("RuntimeState")]
+    [InlineData("healthReport")]
+    [InlineData("rolloutEvaluation")]
+    [InlineData("rollout")]
+    [InlineData("healthReportChannel")]
+    public void ConfigHash_PluginPresentationChangesDoNotRestartAgents(string field)
+    {
+        var configs = new Dictionary<string, Dictionary<string, JsonElement>>
+        {
+            [Cod4xPluginSettingsConstants.Namespace] = new()
+            {
+                ["enabled"] = JsonSerializer.SerializeToElement(true),
+                [field] = JsonSerializer.SerializeToElement(new { lastOperationUtc = DateTime.UnixEpoch, lastError = "Waiting." })
+            }
+        };
+        var before = RepositoryServerConfigProvider.ComputeConfigHash(configs);
+        configs[Cod4xPluginSettingsConstants.Namespace][field] = JsonSerializer.SerializeToElement(new
+        {
+            lastOperationUtc = DateTime.UnixEpoch.AddMinutes(1),
+            lastError = "Still waiting."
+        });
+
+        Assert.Equal(before, RepositoryServerConfigProvider.ComputeConfigHash(configs));
+    }
+
+    [Theory]
+    [InlineData("enabled")]
+    [InlineData("operationRequest")]
+    [InlineData("pluginRootDirectory")]
+    [InlineData("runtimeConfig")]
+    public void ConfigHash_PluginOperatorIntentChangesStillRestartAgents(string field)
+    {
+        var configs = new Dictionary<string, Dictionary<string, JsonElement>>
+        {
+            [Cod4xPluginSettingsConstants.Namespace] = new() { [field] = JsonSerializer.SerializeToElement("before") }
+        };
+        var before = RepositoryServerConfigProvider.ComputeConfigHash(configs);
+        configs[Cod4xPluginSettingsConstants.Namespace][field] = JsonSerializer.SerializeToElement("after");
+
+        Assert.NotEqual(before, RepositoryServerConfigProvider.ComputeConfigHash(configs));
+    }
+
     [Fact]
     public async Task GetAgentEnabledServersAsync_SkipsServersWithMissingFileTransportConfig()
     {

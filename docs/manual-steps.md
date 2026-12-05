@@ -120,11 +120,20 @@ is not gateway-exclusive attestation. No synthetic Agent ingest probe is used.
 An install can remain Running while waiting for real accepted traffic; initial
 migration never revokes the shared legacy credential.
 
+Agent-owned runtime/health/rollout presentation updates do not restart the
+server agent. Operator configuration and operation-request changes still do.
+A confirmed unloaded plugin during a pending rotation is restored with the
+same staged credential; an RCON outage or missing receipt alone does not
+trigger reinstallation.
+
 The separate leased journal is `server-locks/credentials/{gameServerId}.json`;
 the existing server lock/playtime outbox payload is unchanged. It contains
 operation IDs, phases, ETags and key fingerprints, not raw keys. Interrupted
 steps resume on subsequent lifecycle ticks while the original request remains
-queued. If that request was removed or replaced, recover the original operation
+queued. A lost retirement response is recovered only when the candidate still
+matches, the old key changed, this operation's retirement marker is present,
+and current receipt/endpoint proof passes again.
+If that request was removed or replaced, recover the original operation
 ID, action and target rather than queueing a different rotation. An observed
 ownership/key conflict stops explicitly and requires operator investigation.
 Do not delete the journal or revoke keys to force progress: an existing

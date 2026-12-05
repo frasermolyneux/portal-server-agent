@@ -10,7 +10,7 @@ namespace XtremeIdiots.Portal.Server.Agent.App.Agents;
 
 internal enum CredentialRotationPhase
 {
-    Prepared, Provisioning, StagePrepared, Staged, Installing, WaitingReceipt, RetirePrepared, Complete
+    Provisioning, StagePrepared, Installing, WaitingReceipt, Complete
 }
 
 internal sealed record PluginCredentialState
@@ -164,7 +164,7 @@ internal class PluginCredentialJournal(BlobServiceClient storage, ILogger<Plugin
             }
             if (state.OperationId is null)
             {
-                return state.Phase == CredentialRotationPhase.Prepared && state.ActiveSlot is null &&
+                return state.Phase == CredentialRotationPhase.Provisioning && state.ActiveSlot is null &&
                     state.RotationId == Guid.Empty && state.TargetVersion is null;
             }
             if (string.IsNullOrWhiteSpace(state.OperationId) || state.OperationId.Length > 256 ||
@@ -179,18 +179,17 @@ internal class PluginCredentialJournal(BlobServiceClient storage, ILogger<Plugin
             {
                 return false;
             }
-            if (state.Phase >= CredentialRotationPhase.Staged && !IsFingerprint(state.CandidateKeySha256))
+            if (state.Phase >= CredentialRotationPhase.Installing && !IsFingerprint(state.CandidateKeySha256))
             {
                 return false;
             }
-            if (state.Phase is CredentialRotationPhase.StagePrepared or CredentialRotationPhase.RetirePrepared &&
+            if (state.Phase == CredentialRotationPhase.StagePrepared &&
                 (!System.Net.Http.Headers.EntityTagHeaderValue.TryParse(state.ApiManagementETag, out var tag) || tag.IsWeak || tag.Tag == "*"))
             {
                 return false;
             }
             return state.Phase switch
             {
-                CredentialRotationPhase.RetirePrepared => state.ActiveSlot is not null,
                 CredentialRotationPhase.Complete => state.ActiveSlot == state.PendingSlot && state.ActiveKeySha256 == state.CandidateKeySha256,
                 _ => true
             };
