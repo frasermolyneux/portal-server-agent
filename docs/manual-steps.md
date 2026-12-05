@@ -147,7 +147,8 @@ ownership/key conflict stops explicitly and requires operator investigation.
 Do not delete the journal or revoke keys to force progress: an existing
 subscription without a matching journal is refused to protect its unknown
 active credential. A migrated server also refuses shared-key fallback when
-credential management is disabled.
+credential management is disabled; queued operations remain pending and resume
+with the same ID when management is re-enabled.
 
 Absent subscriptions are provisioned automatically with a keyless PUT under
 the journal lease; subsequent key changes use concrete ETag-conditional,

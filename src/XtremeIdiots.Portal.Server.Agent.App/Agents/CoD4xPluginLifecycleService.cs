@@ -200,8 +200,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         try
         {
             var rotation = scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>();
-            var operationAlreadyRunning = rotation?.Enabled == true &&
-                settings.RuntimeState is { } existingRuntime &&
+            var operationAlreadyRunning = settings.RuntimeState is { } existingRuntime &&
                 existingRuntime.LastOperationId == request.OperationId &&
                 existingRuntime.LastOperationStatus is Cod4xPluginOperationStatus.Running or Cod4xPluginOperationStatus.RollbackStarted;
             settings.OperationRequest = request;
@@ -579,7 +578,8 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         {
             if (rotation is not null && await rotation.HasJournalAsync(context.ServerId, ct).ConfigureAwait(false))
             {
-                return ActionResult.Failure("This server has a credential journal; enable credential management before installing. Shared-key fallback is disabled.");
+                _logger.LogWarning("[{Title}] Credential management is disabled; retaining the queued operation without shared-key fallback", context.Title);
+                return ActionResult.Pending("This server has a credential journal; enable credential management to resume. Shared-key fallback is disabled.");
             }
             return await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, null, ct).ConfigureAwait(false);
         }
@@ -587,7 +587,11 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         var targetVersion = request.Action == Cod4xPluginOperationAction.Rollback
             ? runtimeState.PreviousKnownGoodVersion?.Trim()
             : request.TargetVersion?.Trim();
-        if (targetVersion is null || !SupportsCredentialReceipts(targetVersion))
+        if (targetVersion is null || targetVersion.Length > Cod4xPluginSettingsConstants.MaxVersionLength || !IsValidVersionToken(targetVersion))
+        {
+            return ActionResult.Failure("Credential rotation target version is invalid.");
+        }
+        if (!SupportsCredentialReceipts(targetVersion))
         {
             return ActionResult.Failure("Per-server credential rotation requires plugin 0.5 or later, including rollback targets.");
         }
