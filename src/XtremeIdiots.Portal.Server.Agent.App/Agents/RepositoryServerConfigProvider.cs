@@ -1013,6 +1013,15 @@ public sealed class RepositoryServerConfigProvider : IServerConfigProvider
         {
             foreach (var (key, value) in properties)
             {
+                if (ns.Equals(Cod4xPluginSettingsConstants.Namespace, StringComparison.OrdinalIgnoreCase) &&
+                    (key.Equals("runtimeState", StringComparison.OrdinalIgnoreCase) ||
+                     key.Equals("healthReport", StringComparison.OrdinalIgnoreCase) ||
+                     key.Equals("rolloutEvaluation", StringComparison.OrdinalIgnoreCase) ||
+                     key.Equals("rollout", StringComparison.OrdinalIgnoreCase) ||
+                     key.Equals("healthReportChannel", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
                 parts[$"{ns}.{key}"] = value.ToString();
             }
         }

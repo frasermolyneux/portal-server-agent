@@ -574,6 +574,68 @@ public class GameServerAgentTests
     }
 
     [Fact]
+    public async Task RunAsync_LeaseLossDuringConnectPreservesSavedOffset()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var savedOffset = new SavedOffset
+        {
+            Offset = 1234L,
+            FilePath = _testContext.LogFilePath!,
+            SavedAtUtc = DateTime.UtcNow.AddMinutes(-5)
+        };
+        _mockOffsetStore.Setup(o => o.GetOffsetAsync(_testContext.ServerId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(savedOffset);
+        string? currentFilePath = null;
+        _mockTailer.SetupGet(t => t.CurrentFilePath).Returns(() => currentFilePath);
+        _mockTailer.SetupGet(t => t.CurrentOffset).Returns(0L);
+        _mockTailer.Setup(t => t.ConnectAsync(It.IsAny<FileTransportTailerConfig>(), savedOffset.Offset, It.IsAny<CancellationToken>()))
+            .Returns(async (FileTransportTailerConfig config, long? _, CancellationToken token) =>
+            {
+                currentFilePath = config.FilePath;
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            });
+        _mockServerLock.Setup(l => l.RenewAsync(_testContext.ServerId, It.IsAny<CancellationToken>()))
+            .Returns(async (Guid _, CancellationToken token) =>
+            {
+                await entered.Task.WaitAsync(token);
+                return false;
+            });
+
+        await CreateAgent().RunAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        _mockTailer.Verify(t => t.ConnectAsync(It.IsAny<FileTransportTailerConfig>(), savedOffset.Offset, It.IsAny<CancellationToken>()), Times.Once);
+        _mockOffsetStore.Verify(o => o.SaveOffsetAsync(It.IsAny<Guid>(), It.IsAny<long>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockTailer.Verify(t => t.DisposeAsync(), Times.Once);
+        _mockServerLock.Verify(l => l.ReleaseAsync(_testContext.ServerId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task RunAsync_LeaseLossCancelsBlockedStartupPluginOperation()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _mockServerLock.SetupSequence(l => l.RenewAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true)
+            .ReturnsAsync(false);
+        _mockCoD4xPluginLifecycleService
+            .Setup(s => s.ExecuteAsync(It.IsAny<ServerContext>(), It.IsAny<CancellationToken>()))
+            .Returns(async (ServerContext _, CancellationToken token) =>
+            {
+                entered.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            });
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+
+        var running = CreateAgent().RunAsync(cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await running.WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.False(cancellation.IsCancellationRequested);
+        _mockServerLock.Verify(l => l.RenewAsync(_testContext.ServerId, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        _mockServerLock.Verify(l => l.ReleaseAsync(_testContext.ServerId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task RunAsync_WithSftpPrivateKey_PassesAuthenticationSettingsToTailer()
     {
         var context = _testContext with
