@@ -3,9 +3,12 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+using Azure;
+
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 using Moq;
 
@@ -2525,6 +2528,8 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             Assert.NotNull(final.RuntimeState);
             Assert.Equal(Cod4xPluginOperationStatus.Failed, final.RuntimeState!.LastOperationStatus);
             Assert.Contains("outside trusted plugin artifact root", final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(TrustedArtifactRoot, final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(outsideArtifactPath, final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
 
             _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
             _mockCoD4xRconApi.Verify(x => x.LoadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -2930,6 +2935,1148 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
     }
 
     [Fact]
+    public void CredentialReceipt_RequiresCurrentCandidateAndMatchedGuard()
+    {
+        var serverId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var rotationId = Guid.Parse("22222222-2222-2222-2222-222222222222");
+        const string key = "fresh-primary-key";
+        var receipt = $"credentialReceiptVersion=2 credentialReceiptPresent=true credentialReceiptServerId={serverId:D} " +
+            $"credentialReceiptSubscriptionId=cod4x-server-{serverId:D} credentialReceiptRotationId={rotationId:D} " +
+            "credentialReceiptNonce=33333333-3333-3333-3333-333333333333 " +
+            "credentialReceiptMac=587db95429678643b0c5deb200bca3b7fe0edd97a9d01bcbb2267de970385bc0";
+        var output = $"{GuardedRulesHealth("0.5.1").Replace(_serverId.ToString("D"), serverId.ToString("D"))} {receipt}";
+        var context = CreateContext() with { ServerId = serverId };
+
+        Assert.Null(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output, "v0.5.1", context, rotationId, key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output, "v0.5.1", context, Guid.NewGuid(), key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output, "v0.5.1", context, rotationId, "old-primary-key"));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output.Replace("endpointGuard=Matched", "endpointGuard=Mismatch"),
+            "v0.5.1", context, rotationId, key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output.Replace("outboundBlocked=false", "outboundBlocked=true"),
+            "v0.5.1", context, rotationId, key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output + " credentialReceiptPresent=true",
+            "v0.5.1", context, rotationId, key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output.Replace("credentialReceiptVersion=2", "credentialReceiptVersion=1"),
+            "v0.5.1", context, rotationId, key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt($"{GuardedRulesHealth("0.4.1")} {receipt}",
+            "v0.4.1", context, rotationId, key));
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(GuardedRulesHealth("0.5.1"),
+            "v0.5.1", context, rotationId, key));
+    }
+
+    [Theory]
+    [InlineData("credentialReceiptVersion", "1")]
+    [InlineData("credentialReceiptPresent", "false")]
+    [InlineData("credentialReceiptPresent", "TRUE")]
+    [InlineData("credentialReceiptServerId", "00000000-0000-0000-0000-000000000000")]
+    [InlineData("credentialReceiptSubscriptionId", "shared")]
+    [InlineData("credentialReceiptRotationId", "invalid")]
+    [InlineData("credentialReceiptNonce", "00000000-0000-0000-0000-000000000000")]
+    [InlineData("credentialReceiptMac", "a")]
+    public void CredentialReceipt_RejectsMalformedOrMismatchedProof(string field, string value)
+    {
+        var rotationId = Guid.NewGuid();
+        var fields = new Dictionary<string, string>
+        {
+            ["credentialReceiptVersion"] = "2",
+            ["credentialReceiptPresent"] = "true",
+            ["credentialReceiptServerId"] = _serverId.ToString("D"),
+            ["credentialReceiptSubscriptionId"] = $"cod4x-server-{_serverId:D}",
+            ["credentialReceiptRotationId"] = rotationId.ToString("D"),
+            ["credentialReceiptNonce"] = Guid.NewGuid().ToString("D"),
+            ["credentialReceiptMac"] = new string('a', 64)
+        };
+        var message = $"portal-cod4x-credential-receipt:v2\n{_serverId:D}\ncod4x-server-{_serverId:D}\n{rotationId:D}\n{fields["credentialReceiptNonce"]}";
+        fields["credentialReceiptMac"] = Convert.ToHexStringLower(
+            System.Security.Cryptography.HMACSHA256.HashData(Encoding.UTF8.GetBytes("fresh-key"), Encoding.UTF8.GetBytes(message)));
+        fields[field] = value;
+        var output = $"{GuardedRulesHealth("0.5.1")} {string.Join(' ', fields.Select(static item => $"{item.Key}={item.Value}"))}";
+
+        Assert.NotNull(CoD4xPluginLifecycleService.ValidateCredentialReceipt(output, "v0.5.1", CreateContext(), rotationId, "fresh-key"));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RotationSameVersionReloadsWithCandidateWithoutReportingPrematureSuccess()
+    {
+        var artifact = CreateTemporaryArtifact(".so");
+        var rotationId = Guid.NewGuid();
+        const string key = "fresh-per-server-key";
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = "/plugins",
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.5.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "same-version-rotation",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1",
+                ExtensionData = new Dictionary<string, JsonElement> { ["artifactPath"] = ToJsonElement(artifact) }
+            }
+        };
+        SetupConfiguration(settings);
+        _mockCoD4xRconApi.Setup(x => x.PluginInfo(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult("portal-cod4x-plugin version 0.5.1"));
+        _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.5.1")));
+        string? generated = null;
+        _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (Stream stream, string path, CancellationToken token) =>
+            {
+                if (path.EndsWith("portal-cod4x-plugin.config.json", StringComparison.Ordinal))
+                {
+                    using var reader = new StreamReader(stream, leaveOpen: true);
+                    generated = await reader.ReadToEndAsync(token);
+                }
+            });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .Returns(async (Guid _, string _, string _, Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
+                Func<PluginCredentialCandidate, CancellationToken, Task<string?>> _, CancellationToken token, string? _, bool _) =>
+            {
+                Assert.Null(await install(new PluginCredentialCandidate(key, rotationId), token));
+                return PluginCredentialRotationResult.Pending;
+            });
+        try
+        {
+            await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+            using var config = JsonDocument.Parse(Assert.IsType<string>(generated));
+            Assert.Equal(key, config.RootElement.GetProperty("ingestSubscriptionKey").GetString());
+            Assert.Equal(rotationId.ToString("D"), config.RootElement.GetProperty("credentialRotationId").GetString());
+            var persisted = GetPersistedSettings();
+            Assert.Equal(Cod4xPluginOperationStatus.Running, persisted.RuntimeState?.LastOperationStatus);
+            Assert.NotNull(persisted.OperationRequest);
+            Assert.DoesNotContain(key, JsonSerializer.Serialize(persisted));
+            _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Once);
+            _mockCoD4xRconApi.Verify(x => x.LoadPlugin(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Once);
+        }
+        finally
+        {
+            TryDeleteFile(artifact);
+        }
+    }
+
+    [Theory]
+    [InlineData(Cod4xPluginOperationAction.Install, "missing", "missing artifactPath")]
+    [InlineData(Cod4xPluginOperationAction.Rollback, "missing", "missing artifactPath")]
+    [InlineData(Cod4xPluginOperationAction.Install, "empty", "artifactPath is empty")]
+    [InlineData(Cod4xPluginOperationAction.Install, "outside", "outside trusted")]
+    [InlineData(Cod4xPluginOperationAction.Install, "extension", "extension")]
+    [InlineData(Cod4xPluginOperationAction.Install, "blob", "artifactStorageAccountName is invalid")]
+    [InlineData(Cod4xPluginOperationAction.Install, "root", "pluginRootDirectory")]
+    public async Task ExecuteAsync_InvalidManagedArtifactDoesNotStartRotationOrUnload(
+        Cod4xPluginOperationAction action, string problem, string expectedError)
+    {
+        var path = problem switch
+        {
+            "empty" => string.Empty,
+            "outside" => Path.Combine(Path.GetTempPath(), $"outside-{Guid.NewGuid():N}.so"),
+            "extension" => Path.Combine(TrustedArtifactRoot, "invalid.txt"),
+            _ => Path.Combine(TrustedArtifactRoot, $"missing-{Guid.NewGuid():N}.so")
+        };
+        var extensionData = problem == "missing" ? null : CreateExtensionData("artifactPath", path);
+        if (problem == "blob")
+        {
+            extensionData!["artifactStorageAccountName"] = ToJsonElement("Invalid-Name");
+            extensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+        }
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = problem == "root" ? "/plugins/../invalid" : "/plugins",
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.5.1", PreviousKnownGoodVersion = "v0.5.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "invalid-artifact",
+                Action = action,
+                TargetVersion = action == Cod4xPluginOperationAction.Install ? "v0.5.1" : null,
+                ExtensionData = extensionData
+            }
+        });
+        var journal = new Mock<IPluginCredentialJournal>(MockBehavior.Strict);
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = true },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+        var persisted = GetPersistedSettings();
+        Assert.Equal(action == Cod4xPluginOperationAction.Rollback
+            ? Cod4xPluginOperationStatus.RollbackFailed : Cod4xPluginOperationStatus.Failed,
+            persisted.RuntimeState?.LastOperationStatus);
+        Assert.Contains(expectedError, persisted.RuntimeState?.LastError ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(persisted.OperationRequest);
+        journal.Verify(x => x.TryAcquireAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_StagedRotationWithMissingArtifactRemainsPendingWithoutUnload()
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "staged",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "staged",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        string? observedStartError = null;
+        string? observedInstallError = null;
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .Returns(async (Guid _, string _, string _, Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
+                Func<PluginCredentialCandidate, CancellationToken, Task<string?>> _, CancellationToken token, string? startError, bool _) =>
+            {
+                observedStartError = startError;
+                observedInstallError = await install(new PluginCredentialCandidate("staged-key", Guid.NewGuid()), token);
+                return PluginCredentialRotationResult.Pending;
+            });
+
+        await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+        Assert.Contains("missing artifactPath", observedStartError, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("missing artifactPath", observedInstallError, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(_logger.Entries, entry => entry.Level == LogLevel.Warning &&
+            entry.Message.Contains("Invalid plugin artifact request", StringComparison.Ordinal));
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_TransientArtifactStagingFailureRemainsPendingWithoutUnload()
+    {
+        Directory.CreateDirectory(TrustedArtifactRoot);
+        var blockedDirectory = Path.Combine(TrustedArtifactRoot, $"blocked-{Guid.NewGuid():N}");
+        File.WriteAllText(blockedDirectory, "occupied");
+        try
+        {
+            SetupConfiguration(new Cod4xPluginSettingsDocument
+            {
+                Enabled = true,
+                OperationRequest = new Cod4xPluginOperationRequest
+                {
+                    OperationId = "retry-download",
+                    Action = Cod4xPluginOperationAction.Install,
+                    TargetVersion = "v0.5.1",
+                    ExtensionData = new Dictionary<string, JsonElement>
+                    {
+                        ["artifactPath"] = ToJsonElement(Path.Combine(blockedDirectory, "plugin.so")),
+                        ["artifactStorageAccountName"] = ToJsonElement("storcod4xartifacts"),
+                        ["artifactContainerName"] = ToJsonElement("plugin-artifacts")
+                    }
+                }
+            });
+            var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+            rotation.SetupGet(x => x.Enabled).Returns(true);
+            string? observedStartError = "not called";
+            string? observedInstallError = null;
+            rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+                It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+                .Returns(async (Guid _, string _, string _, Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
+                    Func<PluginCredentialCandidate, CancellationToken, Task<string?>> _, CancellationToken token, string? startError, bool _) =>
+                {
+                    observedStartError = startError;
+                    observedInstallError = await install(new PluginCredentialCandidate("staged-key", Guid.NewGuid()), token);
+                    return PluginCredentialRotationResult.Pending;
+                });
+
+            await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+            Assert.Null(observedStartError);
+            Assert.Contains("Artifact staging failed", observedInstallError, StringComparison.OrdinalIgnoreCase);
+            var persisted = GetPersistedSettings();
+            Assert.Equal(Cod4xPluginOperationStatus.Running, persisted.RuntimeState?.LastOperationStatus);
+            Assert.NotNull(persisted.OperationRequest);
+            _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally
+        {
+            TryDeleteFile(blockedDirectory);
+        }
+    }
+
+    [Theory]
+    [InlineData("rollout")]
+    [InlineData("canary")]
+    [InlineData("endpoint")]
+    [InlineData("agent")]
+    [InlineData("version")]
+    public async Task ExecuteAsync_ChangedPreflightPausesAnExistingRotation(string problem)
+    {
+        var request = new Cod4xPluginOperationRequest
+        {
+            OperationId = "paused",
+            Action = Cod4xPluginOperationAction.Install,
+            TargetVersion = problem == "version" ? null : "v0.5.1"
+        };
+        if (problem is "rollout" or "canary")
+        {
+            request.ExtensionData = new Dictionary<string, JsonElement>
+            {
+                ["rolloutApproved"] = ToJsonElement(problem != "rollout"),
+                ["canaryHealthy"] = ToJsonElement(problem != "canary"),
+                ["rolloutStage"] = ToJsonElement("canary")
+            };
+        }
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "paused",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = request
+        });
+        var state = new PluginCredentialState
+        {
+            ServerId = _serverId,
+            OperationId = "paused",
+            RotationId = Guid.NewGuid(),
+            TargetVersion = "v0.5.1",
+            Phase = CredentialRotationPhase.WaitingReceipt
+        };
+        var lease = new Mock<IPluginCredentialJournalLease>();
+        lease.Setup(x => x.ReadAsync()).ReturnsAsync(new PluginCredentialSnapshot(state, new ETag("current")));
+        lease.Setup(x => x.DisposeAsync()).Returns(ValueTask.CompletedTask);
+        var journal = new Mock<IPluginCredentialJournal>();
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        journal.Setup(x => x.TryAcquireAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(lease.Object);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = true },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+        var context = problem switch
+        {
+            "endpoint" => CreateContext() with { QueryPort = 0 },
+            "agent" => CreateContext() with { AgentNamePrefix = string.Empty },
+            _ => CreateContext()
+        };
+
+        await CreateService(rotation: rotation).ExecuteAsync(context);
+
+        lease.Verify(x => x.WriteAsync(It.IsAny<PluginCredentialState>(), It.IsAny<ETag>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Contains(_logger.Entries, entry => entry.Message.Contains("Credential rotation is paused", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NewManagedRolloutDenialRecordsBlockedTelemetry()
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                ExtensionData = new Dictionary<string, JsonElement> { ["rolloutGatePassed"] = ToJsonElement(true) }
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "rollout-denied",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1",
+                ExtensionData = new Dictionary<string, JsonElement>
+                {
+                    ["rolloutApproved"] = ToJsonElement(false),
+                    ["rolloutStage"] = ToJsonElement("canary")
+                }
+            }
+        });
+        var journal = new Mock<IPluginCredentialJournal>(MockBehavior.Strict);
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = true },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+        var persisted = GetPersistedSettings();
+        Assert.Equal(Cod4xPluginOperationStatus.Failed, persisted.RuntimeState?.LastOperationStatus);
+        Assert.False(persisted.RuntimeState!.ExtensionData!["rolloutGatePassed"].GetBoolean());
+        var report = persisted.RuntimeState.ExtensionData["healthReport"];
+        Assert.Equal("rollout-blocked", report.GetProperty("HealthStatus").GetString());
+        Assert.Equal("canary", report.GetProperty("RolloutStage").GetString());
+        Assert.False(report.GetProperty("RolloutGatePassed").GetBoolean());
+        Assert.False(persisted.ExtensionData!["rolloutEvaluation"].GetProperty("rolloutGatePassed").GetBoolean());
+        journal.Verify(x => x.TryAcquireAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData("action")]
+    [InlineData("numeric-action")]
+    [InlineData("requestedBy")]
+    public async Task ExecuteAsync_InvalidInProgressRequestRemainsQueued(string problem)
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "in-progress",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "in-progress",
+                Action = problem switch
+                {
+                    "action" => Cod4xPluginOperationAction.Unknown,
+                    "numeric-action" => (Cod4xPluginOperationAction)99,
+                    _ => Cod4xPluginOperationAction.Install
+                },
+                TargetVersion = "v0.5.1",
+                RequestedBy = problem == "requestedBy" ? new string('a', Cod4xPluginSettingsConstants.MaxRequestedByLength + 1) : null
+            }
+        });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+
+        await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Contains(_logger.Entries, entry => entry.Message.Contains("Retaining an invalid plugin operation", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("numeric-action")]
+    [InlineData("missing-id")]
+    [InlineData("long-id")]
+    public async Task ExecuteAsync_InvalidRequestCannotConsumePendingJournalAfterAnotherOperation(string problem)
+    {
+        var rotationId = problem == "long-id"
+            ? new string('a', Cod4xPluginSettingsConstants.MaxOperationIdLength)
+            : "rotation";
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "independent-unload",
+                LastOperationStatus = Cod4xPluginOperationStatus.Succeeded
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = problem switch
+                {
+                    "missing-id" => null,
+                    "long-id" => rotationId + "x",
+                    _ => rotationId
+                },
+                Action = problem == "numeric-action"
+                    ? (Cod4xPluginOperationAction)99
+                    : Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        });
+        var state = new PluginCredentialState
+        {
+            ServerId = _serverId,
+            OperationId = rotationId,
+            RotationId = Guid.NewGuid(),
+            TargetVersion = "v0.5.1",
+            Phase = CredentialRotationPhase.WaitingReceipt
+        };
+        var lease = new Mock<IPluginCredentialJournalLease>();
+        lease.Setup(x => x.ReadAsync()).ReturnsAsync(new PluginCredentialSnapshot(state, new ETag("current")));
+        lease.Setup(x => x.DisposeAsync()).Returns(ValueTask.CompletedTask);
+        var journal = new Mock<IPluginCredentialJournal>();
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        journal.Setup(x => x.TryAcquireAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(lease.Object);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = true },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        lease.Verify(x => x.WriteAsync(It.IsAny<PluginCredentialState>(), It.IsAny<ETag>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_InvalidRequestWaitsIfJournalLookupFails()
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "independent-unload",
+                LastOperationStatus = Cod4xPluginOperationStatus.Succeeded
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "rotation",
+                Action = (Cod4xPluginOperationAction)99
+            }
+        });
+        var journal = new Mock<IPluginCredentialJournal>(MockBehavior.Strict);
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("Temporary storage failure."));
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = true },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(Cod4xPluginOperationAction.Unknown)]
+    [InlineData((Cod4xPluginOperationAction)99)]
+    [InlineData((Cod4xPluginOperationAction)(-1))]
+    public async Task ExecuteAsync_InvalidNewActionDoesNotStartCredentialRotation(Cod4xPluginOperationAction action)
+    {
+        var artifact = CreateTemporaryArtifact(".so");
+        try
+        {
+            SetupConfiguration(new Cod4xPluginSettingsDocument
+            {
+                Enabled = true,
+                OperationRequest = new Cod4xPluginOperationRequest
+                {
+                    OperationId = "invalid-action",
+                    Action = action,
+                    TargetVersion = "v0.5.1",
+                    ExtensionData = CreateExtensionData("artifactPath", artifact)
+                }
+            });
+            var journal = new Mock<IPluginCredentialJournal>(MockBehavior.Strict);
+            journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(false);
+            var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+            var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = true },
+                journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+            await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+            var persisted = GetPersistedSettings();
+            Assert.Null(persisted.OperationRequest);
+            Assert.Equal(Cod4xPluginOperationStatus.Failed, persisted.RuntimeState?.LastOperationStatus);
+            Assert.Contains("action is invalid", persisted.RuntimeState?.LastError, StringComparison.Ordinal);
+            journal.Verify(x => x.TryAcquireAsync(_serverId, It.IsAny<CancellationToken>()), Times.Never);
+            subscriptions.VerifyNoOtherCalls();
+            _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally
+        {
+            TryDeleteFile(artifact);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExecuteAsync_UnloadWithPendingRotationIdLeavesItRecoverable(bool managementEnabled)
+    {
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "rotation",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "rotation",
+                Action = Cod4xPluginOperationAction.Unload
+            }
+        };
+        SetupConfiguration(settings);
+        var keys = new PluginSubscriptionKeys("old-primary", "staged-secondary");
+        var state = new PluginCredentialState
+        {
+            ServerId = _serverId,
+            OperationId = "rotation",
+            RotationId = Guid.NewGuid(),
+            TargetVersion = "v0.5.1",
+            Phase = CredentialRotationPhase.WaitingReceipt,
+            ActiveSlot = PluginCredentialSlot.Primary,
+            PendingSlot = PluginCredentialSlot.Secondary,
+            ActiveKeySha256 = keys.Fingerprint(PluginCredentialSlot.Primary),
+            CandidateKeySha256 = keys.Fingerprint(PluginCredentialSlot.Secondary)
+        };
+        var lease = new Mock<IPluginCredentialJournalLease>();
+        lease.Setup(x => x.ReadAsync()).ReturnsAsync(new PluginCredentialSnapshot(state, new ETag("current")));
+        lease.Setup(x => x.WriteAsync(It.IsAny<PluginCredentialState>(), It.IsAny<ETag>())).Returns(Task.CompletedTask);
+        lease.Setup(x => x.DisposeAsync()).Returns(ValueTask.CompletedTask);
+        var journal = new Mock<IPluginCredentialJournal>();
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        journal.Setup(x => x.TryAcquireAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(lease.Object);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var options = new CoD4xPluginCredentialOptions { Enabled = managementEnabled };
+        var rotation = new CoD4xPluginCredentialRotation(options, journal.Object, subscriptions.Object,
+            NullLogger<CoD4xPluginCredentialRotation>.Instance);
+        var service = CreateService(rotation: rotation);
+
+        await service.ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        lease.Verify(x => x.WriteAsync(It.IsAny<PluginCredentialState>(), It.IsAny<ETag>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+
+        options.Enabled = true;
+        settings.OperationRequest!.Action = Cod4xPluginOperationAction.Install;
+        settings.OperationRequest.TargetVersion = "v0.5.1";
+        SetupConfiguration(settings);
+        subscriptions.Setup(x => x.GetAsync(_serverId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new PluginSubscription("\"stable\"", "owned"));
+        subscriptions.Setup(x => x.GetKeysAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(keys);
+        _mockCoD4xRconApi.Setup(x => x.PluginInfo(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult("portal-cod4x-plugin version 0.5.1"));
+        _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.5.1")));
+
+        await service.ExecuteAsync(CreateContext());
+
+        subscriptions.Verify(x => x.GetKeysAsync(_serverId, It.IsAny<CancellationToken>()), Times.Once);
+        lease.Verify(x => x.WriteAsync(It.Is<PluginCredentialState>(s =>
+            s.Phase == CredentialRotationPhase.WaitingReceipt &&
+            s.LastError != null && s.LastError.Contains("did not prove acceptance", StringComparison.Ordinal)),
+            It.IsAny<ETag>()), Times.Once);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExecuteAsync_SeparateUnloadIdIsAllowedDuringPendingRotation(bool managementEnabled)
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "rotation",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "independent-unload",
+                Action = Cod4xPluginOperationAction.Unload
+            }
+        });
+        var state = new PluginCredentialState
+        {
+            ServerId = _serverId,
+            OperationId = "rotation",
+            RotationId = Guid.NewGuid(),
+            TargetVersion = "v0.5.1",
+            Phase = CredentialRotationPhase.WaitingReceipt
+        };
+        var lease = new Mock<IPluginCredentialJournalLease>();
+        lease.Setup(x => x.ReadAsync()).ReturnsAsync(new PluginCredentialSnapshot(state, new ETag("current")));
+        lease.Setup(x => x.DisposeAsync()).Returns(ValueTask.CompletedTask);
+        var journal = new Mock<IPluginCredentialJournal>();
+        journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        journal.Setup(x => x.TryAcquireAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(lease.Object);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = managementEnabled },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Once);
+        lease.Verify(x => x.WriteAsync(It.IsAny<PluginCredentialState>(), It.IsAny<ETag>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(true, "lookup")]
+    [InlineData(false, "lookup")]
+    [InlineData(true, "busy")]
+    [InlineData(false, "busy")]
+    public async Task ExecuteAsync_UnloadWaitsWhenJournalOwnershipCannotBeChecked(bool managementEnabled, string problem)
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "rotation",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "rotation",
+                Action = Cod4xPluginOperationAction.Unload
+            }
+        });
+        var journal = new Mock<IPluginCredentialJournal>(MockBehavior.Strict);
+        if (problem == "lookup")
+        {
+            journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new HttpRequestException("Temporary storage failure."));
+        }
+        else
+        {
+            journal.Setup(x => x.ExistsAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            journal.Setup(x => x.TryAcquireAsync(_serverId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync((IPluginCredentialJournalLease?)null);
+        }
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions { Enabled = managementEnabled },
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await CreateService(rotation: rotation).ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        subscriptions.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_UnloadWaitsWhenConfiguredCredentialManagementIsUnavailable()
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "rotation",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "rotation",
+                Action = Cod4xPluginOperationAction.Unload
+            }
+        });
+        var overrides = new Dictionary<string, string?>
+        {
+            [$"{CoD4xPluginCredentialOptions.SectionName}:Enabled"] = "true"
+        };
+
+        await CreateService(configurationOverrides: overrides).ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(Cod4xPluginOperationAction.Install)]
+    [InlineData(Cod4xPluginOperationAction.Rollback)]
+    public async Task ExecuteAsync_RotationRejectsLegacyTargetsBeforeMutation(Cod4xPluginOperationAction action)
+    {
+        var settings = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.5.1", PreviousKnownGoodVersion = "v0.4.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "legacy-rotation",
+                Action = action,
+                TargetVersion = action == Cod4xPluginOperationAction.Install ? "v0.4.1" : null,
+                ExtensionData = new Dictionary<string, JsonElement> { ["artifactPath"] = ToJsonElement(Path.Combine(TrustedArtifactRoot, "legacy.so")) }
+            }
+        };
+        SetupConfiguration(settings);
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), true))
+            .ReturnsAsync(PluginCredentialRotationResult.InvalidRequest);
+
+        await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+        Assert.Contains("0.5", GetPersistedSettings().RuntimeState?.LastError ?? string.Empty);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        rotation.Verify(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), true), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("unloaded", true)]
+    [InlineData("outage", false)]
+    [InlineData("missing-receipt", false)]
+    public async Task ExecuteAsync_PendingRotationRecoversOnlyConfirmedPluginDrift(string state, bool expectReload)
+    {
+        var artifact = CreateTemporaryArtifact(".so");
+        var rotationId = Guid.NewGuid();
+        const string key = "same-staged-key";
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = "/plugins",
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.5.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "pending-rotation",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1",
+                ExtensionData = new Dictionary<string, JsonElement> { ["artifactPath"] = ToJsonElement(artifact) }
+            }
+        });
+        _mockCoD4xRconApi.SetupSequence(x => x.PluginInfo(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(state switch
+            {
+                "outage" => new ApiResult<string>(HttpStatusCode.ServiceUnavailable),
+                "unloaded" => SuccessResult("Total of 0 loaded plugins."),
+                _ => SuccessResult("portal-cod4x-plugin version 0.5.1")
+            })
+            .ReturnsAsync(SuccessResult("portal-cod4x-plugin version 0.5.1"));
+        _mockCoD4xRconApi.Setup(x => x.PortalPluginHealth(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(SuccessResult(GuardedRulesHealth("0.5.1")));
+        string? generated = null;
+        _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (Stream stream, string path, CancellationToken token) =>
+            {
+                if (path.EndsWith("portal-cod4x-plugin.config.json", StringComparison.Ordinal))
+                {
+                    using var reader = new StreamReader(stream, leaveOpen: true);
+                    generated = await reader.ReadToEndAsync(token);
+                }
+            });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .Returns(async (Guid _, string _, string _, Func<PluginCredentialCandidate, CancellationToken, Task<string?>> _,
+                Func<PluginCredentialCandidate, CancellationToken, Task<string?>> verify, CancellationToken token, string? _, bool _) =>
+            {
+                Assert.NotNull(await verify(new PluginCredentialCandidate(key, rotationId), token));
+                return PluginCredentialRotationResult.Pending;
+            });
+        try
+        {
+            await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+            Assert.NotNull(GetPersistedSettings().OperationRequest);
+            _mockCoD4xRconApi.Verify(x => x.LoadPlugin(_serverId, It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()),
+                expectReload ? Times.Once() : Times.Never());
+            if (expectReload)
+            {
+                using var config = JsonDocument.Parse(Assert.IsType<string>(generated));
+                Assert.Equal(key, config.RootElement.GetProperty("ingestSubscriptionKey").GetString());
+                Assert.Equal(rotationId.ToString("D"), config.RootElement.GetProperty("credentialRotationId").GetString());
+            }
+            else
+            {
+                Assert.Null(generated);
+            }
+        }
+        finally
+        {
+            TryDeleteFile(artifact);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DisabledManagementCannotFallBackToSharedKeyOnMigratedServer()
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "migrated-install",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.Setup(x => x.HasJournalAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+        Assert.NotNull(GetPersistedSettings().OperationRequest);
+        Assert.Equal(Cod4xPluginOperationStatus.Running, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DisabledJournalLookupFailureRetainsAndResumesOperation()
+    {
+        var current = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "lookup-retry",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "lookup-retry",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        };
+        _mockGameServerConfigurationsApi.Setup(x => x.GetConfigurations(_serverId, It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromResult(BuildConfigurationsResult(current)));
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => current = DeserializeSettings(dto.Configuration))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.Setup(x => x.HasJournalAsync(_serverId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("Temporary storage failure."));
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .ReturnsAsync(PluginCredentialRotationResult.Complete);
+        var service = CreateService(rotation: rotation.Object);
+
+        await service.ExecuteAsync(CreateContext());
+
+        Assert.Equal("lookup-retry", current.OperationRequest?.OperationId);
+        Assert.Equal(Cod4xPluginOperationStatus.Running, current.RuntimeState!.LastOperationStatus);
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Contains(_logger.Entries, entry => entry.Message.Contains("Unable to check the credential journal", StringComparison.Ordinal));
+
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        await service.ExecuteAsync(CreateContext());
+
+        Assert.Null(current.OperationRequest);
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, current.RuntimeState.LastOperationStatus);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DisabledManagementRetainsAndResumesTheSamePendingOperation()
+    {
+        var current = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            RuntimeState = new Cod4xPluginRuntimeState
+            {
+                LastOperationId = "interrupted",
+                LastOperationStatus = Cod4xPluginOperationStatus.Running
+            },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "interrupted",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        };
+        _mockGameServerConfigurationsApi.Setup(x => x.GetConfigurations(_serverId, It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromResult(BuildConfigurationsResult(current)));
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => current = DeserializeSettings(dto.Configuration))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.Setup(x => x.HasJournalAsync(_serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .ReturnsAsync(PluginCredentialRotationResult.Complete);
+        var service = CreateService(rotation: rotation.Object);
+
+        await service.ExecuteAsync(CreateContext());
+        await service.ExecuteAsync(CreateContext());
+
+        Assert.Equal("interrupted", current.OperationRequest?.OperationId);
+        Assert.Equal(Cod4xPluginOperationStatus.Running, current.RuntimeState!.LastOperationStatus);
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        await service.ExecuteAsync(CreateContext());
+
+        Assert.Null(current.OperationRequest);
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, current.RuntimeState.LastOperationStatus);
+        rotation.Verify(x => x.ExecuteAsync(_serverId, "interrupted", "v0.5.1",
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("v0.5.1+build")]
+    [InlineData("v0.5.1-bad suffix")]
+    [InlineData("overlong")]
+    public async Task ExecuteAsync_InvalidRotationTargetCannotStageCredentials(string target)
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "invalid-version",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = target == "overlong" ? "v0.5.1-" + new string('a', Cod4xPluginSettingsConstants.MaxVersionLength) : target
+            }
+        });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), true))
+            .ReturnsAsync(PluginCredentialRotationResult.InvalidRequest);
+
+        await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+        Assert.Equal(Cod4xPluginOperationStatus.Failed, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+        rotation.Verify(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), true), Times.Once);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CompletedRotationPreservesANewlyQueuedOperation()
+    {
+        SetupConfiguration(new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "finishing-install",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1",
+                ExtensionData = new Dictionary<string, JsonElement>
+                {
+                    ["healthReportChannel"] = ToJsonElement("rotation-health"),
+                    ["rollout"] = ToJsonElement(new { rolloutStage = "canary", rolloutApproved = true, canaryHealthy = true })
+                }
+            }
+        });
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .Returns(() =>
+            {
+                SetupConfiguration(new Cod4xPluginSettingsDocument
+                {
+                    Enabled = true,
+                    OperationRequest = new Cod4xPluginOperationRequest
+                    {
+                        OperationId = "new-install",
+                        Action = Cod4xPluginOperationAction.Install,
+                        TargetVersion = "v0.5.2"
+                    }
+                });
+                return Task.FromResult(PluginCredentialRotationResult.Complete);
+            });
+
+        await CreateService(rotation: rotation.Object).ExecuteAsync(CreateContext());
+
+        var persisted = GetPersistedSettings();
+        Assert.Equal("new-install", persisted.OperationRequest?.OperationId);
+        Assert.Equal("v0.5.1", persisted.RuntimeState?.CurrentVersion);
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, persisted.RuntimeState?.LastOperationStatus);
+        Assert.Equal("canary", persisted.ExtensionData!["rollout"].GetProperty("rolloutStage").GetString());
+        Assert.True(persisted.ExtensionData["rolloutEvaluation"].GetProperty("rolloutGatePassed").GetBoolean());
+        Assert.Equal("rotation-health", persisted.ExtensionData["healthReportChannel"].GetString());
+        Assert.Equal("canary", persisted.RuntimeState!.ExtensionData!["healthReport"].GetProperty("RolloutStage").GetString());
+        Assert.True(persisted.RuntimeState.ExtensionData["healthReport"].GetProperty("RolloutGatePassed").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_RepeatedPendingTicksWriteRunningOnceAndMergeTerminalState(bool fail)
+    {
+        var current = new Cod4xPluginSettingsDocument
+        {
+            Enabled = true,
+            PluginRootDirectory = "/initial",
+            RuntimeState = new Cod4xPluginRuntimeState { CurrentVersion = "v0.4.1" },
+            OperationRequest = new Cod4xPluginOperationRequest
+            {
+                OperationId = "pending-install",
+                Action = Cod4xPluginOperationAction.Install,
+                TargetVersion = "v0.5.1"
+            }
+        };
+        _mockGameServerConfigurationsApi.Setup(x => x.GetConfigurations(_serverId, It.IsAny<CancellationToken>()))
+            .Returns(() => Task.FromResult(BuildConfigurationsResult(current)));
+        _mockGameServerConfigurationsApi.Setup(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, string, UpsertConfigurationDto, CancellationToken>((_, _, dto, _) => current = DeserializeSettings(dto.Configuration))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK));
+        var rotation = new Mock<ICoD4xPluginCredentialRotation>();
+        rotation.SetupGet(x => x.Enabled).Returns(true);
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .ReturnsAsync(PluginCredentialRotationResult.Pending);
+        var service = CreateService(rotation: rotation.Object);
+
+        await service.ExecuteAsync(CreateContext());
+        var startedAt = current.RuntimeState!.LastOperationUtc;
+        current.PluginRootDirectory = "/operator-edit";
+        current.ExtensionData = new Dictionary<string, JsonElement> { ["operatorSetting"] = ToJsonElement("keep") };
+        await service.ExecuteAsync(CreateContext());
+        await service.ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Once);
+        Assert.Equal(startedAt, current.RuntimeState.LastOperationUtc);
+        Assert.Equal(Cod4xPluginOperationStatus.Running, current.RuntimeState.LastOperationStatus);
+
+        rotation.Setup(x => x.ExecuteAsync(It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(),
+            It.IsAny<Func<PluginCredentialCandidate, CancellationToken, Task<string?>>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>(), It.IsAny<bool>()))
+            .Returns(() =>
+            {
+                current.OperationRequest = new Cod4xPluginOperationRequest
+                {
+                    OperationId = "new-request",
+                    Action = Cod4xPluginOperationAction.Install,
+                    TargetVersion = "v0.5.2"
+                };
+                return fail
+                    ? Task.FromException<PluginCredentialRotationResult>(new PluginCredentialConflictException("Observed credential conflict."))
+                    : Task.FromResult(PluginCredentialRotationResult.Complete);
+            });
+        await service.ExecuteAsync(CreateContext());
+
+        _mockGameServerConfigurationsApi.Verify(x => x.UpsertConfiguration(_serverId, Cod4xPluginSettingsConstants.Namespace,
+            It.IsAny<UpsertConfigurationDto>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        Assert.Equal("/operator-edit", current.PluginRootDirectory);
+        Assert.Equal("keep", current.ExtensionData!["operatorSetting"].GetString());
+        Assert.Equal("new-request", current.OperationRequest?.OperationId);
+        Assert.Equal(fail ? Cod4xPluginOperationStatus.Failed : Cod4xPluginOperationStatus.Succeeded, current.RuntimeState!.LastOperationStatus);
+        if (fail)
+        {
+            Assert.Equal("Observed credential conflict.", current.RuntimeState.LastError);
+        }
+    }
+
+    [Fact]
     public async Task ExecuteAsync_InstallWithUnverifiedRulesHealth_DoesNotReportSuccess()
     {
         var artifactPath = CreateTemporaryArtifact(".so");
@@ -3091,7 +4238,16 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         }
     }
 
-    private CoD4xPluginLifecycleService CreateService(Dictionary<string, string?>? configurationOverrides = null)
+    private Cod4xPluginSettingsDocument GetPersistedSettings()
+    {
+        var invocation = _mockGameServerConfigurationsApi.Invocations.Last(x => x.Method.Name == "UpsertConfiguration");
+        var payload = Assert.IsType<UpsertConfigurationDto>(invocation.Arguments[2]);
+        return Assert.IsType<Cod4xPluginSettingsDocument>(
+            JsonSerializer.Deserialize<Cod4xPluginSettingsDocument>(payload.Configuration, JsonOptions));
+    }
+
+    private CoD4xPluginLifecycleService CreateService(
+        Dictionary<string, string?>? configurationOverrides = null, ICoD4xPluginCredentialRotation? rotation = null)
     {
         var configurationValues = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
@@ -3124,6 +4280,10 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         services.AddSingleton(_mockRemoteOpsSessionCoordinator.Object);
         services.AddSingleton<IConfiguration>(configuration);
         services.AddSingleton<ILogger<CoD4xPluginLifecycleService>>(_logger);
+        if (rotation is not null)
+        {
+            services.AddSingleton(rotation);
+        }
 
         var serviceProvider = services.BuildServiceProvider();
         var scopeFactory = serviceProvider.GetRequiredService<IServiceScopeFactory>();
