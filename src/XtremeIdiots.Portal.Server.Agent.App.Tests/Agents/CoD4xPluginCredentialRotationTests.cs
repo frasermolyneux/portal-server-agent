@@ -19,7 +19,7 @@ public class CoD4xPluginCredentialRotationTests
         var api = new Subscriptions(serverId);
         var journal = new Journal(serverId);
 
-        Assert.True(await Create(journal, api).CanUnloadAsync(serverId, "unload", CancellationToken.None));
+        Assert.True(await Create(journal, api).CanFinalizeWithoutRotationAsync(serverId, "unload", CancellationToken.None));
 
         Assert.Equal(0, journal.Acquires);
         Assert.Null(journal.State.OperationId);
@@ -34,7 +34,7 @@ public class CoD4xPluginCredentialRotationTests
         var journal = CreateActiveJournal(serverId, api);
         var before = journal.State;
 
-        Assert.True(await Create(journal, api).CanUnloadAsync(serverId, "previous", CancellationToken.None));
+        Assert.True(await Create(journal, api).CanFinalizeWithoutRotationAsync(serverId, "previous", CancellationToken.None));
 
         Assert.Equal(before, journal.State);
         Assert.Equal(0, api.Writes);
@@ -52,7 +52,7 @@ public class CoD4xPluginCredentialRotationTests
         var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions(),
             journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
 
-        Assert.False(await rotation.CanUnloadAsync(serverId, "unload", CancellationToken.None));
+        Assert.False(await rotation.CanFinalizeWithoutRotationAsync(serverId, "unload", CancellationToken.None));
         subscriptions.VerifyNoOtherCalls();
     }
 
@@ -81,7 +81,7 @@ public class CoD4xPluginCredentialRotationTests
             journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            rotation.CanUnloadAsync(serverId, "unload", CancellationToken.None));
+            rotation.CanFinalizeWithoutRotationAsync(serverId, "unload", CancellationToken.None));
         subscriptions.VerifyNoOtherCalls();
     }
 

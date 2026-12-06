@@ -145,7 +145,8 @@ the original values to resume. If management is disabled and the journal
 cannot be checked, the operation stays queued without shared-key fallback.
 An unload must use a separate operation ID while a rotation is pending; a
 same-ID unload waits. After a separate unload, restore the original request
-and operation ID to resume the rotation.
+and operation ID to resume the rotation. A malformed request that may belong
+to an unfinished rotation remains queued until corrected.
 
 The separate leased journal is `server-locks/credentials/{gameServerId}.json`;
 the existing server lock/playtime outbox payload is unchanged. It contains

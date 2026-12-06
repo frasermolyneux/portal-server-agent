@@ -162,13 +162,13 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 return;
             }
 
-            if (scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>() is not null &&
-                !string.IsNullOrWhiteSpace(request.OperationId) &&
-                settings.RuntimeState is { } pendingRuntime &&
-                pendingRuntime.LastOperationId == request.OperationId &&
-                pendingRuntime.LastOperationStatus is Cod4xPluginOperationStatus.Running or Cod4xPluginOperationStatus.RollbackStarted)
+            if (!await CanFinalizeWithoutRotationAsync(
+                    scope.ServiceProvider.GetService<ICoD4xPluginCredentialRotation>(),
+                    context,
+                    Truncate(request.OperationId, Cod4xPluginSettingsConstants.MaxOperationIdLength),
+                    ct).ConfigureAwait(false))
             {
-                _logger.LogWarning("[{Title}] Retaining an in-progress plugin operation until its request is valid", context.Title);
+                _logger.LogWarning("[{Title}] Retaining an invalid plugin operation until its request and journal ownership can be resolved", context.Title);
                 return;
             }
 
@@ -568,6 +568,29 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         return removed;
     }
 
+    private async Task<bool> CanFinalizeWithoutRotationAsync(
+        ICoD4xPluginCredentialRotation? rotation,
+        ServerContext context,
+        string? operationId,
+        CancellationToken ct)
+    {
+        if (rotation is null)
+        {
+            return !_configuration.GetValue<bool>($"{CoD4xPluginCredentialOptions.SectionName}:Enabled");
+        }
+
+        try
+        {
+            return await rotation.CanFinalizeWithoutRotationAsync(context.ServerId, operationId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning("[{Title}] Unable to check credential journal ownership ({ErrorType}); retaining the operation",
+                context.Title, ex.GetType().Name);
+            return false;
+        }
+    }
+
     private async Task<ActionResult> ExecuteActionWithCredentialsAsync(
         IRepositoryApiClient repositoryApiClient,
         ServerContext context,
@@ -580,26 +603,10 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
     {
         if (request.Action == Cod4xPluginOperationAction.Unload)
         {
-            if (rotation is null && _configuration.GetValue<bool>($"{CoD4xPluginCredentialOptions.SectionName}:Enabled"))
+            if (!await CanFinalizeWithoutRotationAsync(rotation, context, request.OperationId, ct).ConfigureAwait(false))
             {
-                return ActionResult.Pending("Credential management is unavailable; unload will be retried after journal ownership can be checked.");
-            }
-            if (rotation is not null)
-            {
-                try
-                {
-                    if (!await rotation.CanUnloadAsync(context.ServerId, request.OperationId!, ct).ConfigureAwait(false))
-                    {
-                        _logger.LogWarning("[{Title}] Retaining unload while its operation ID belongs to a pending credential rotation or the journal is busy", context.Title);
-                        return ActionResult.Pending("The credential journal is busy or this operation ID belongs to a pending rotation; retry or use a separate ID.");
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning("[{Title}] Unable to check credential journal ownership before unload ({ErrorType}); retaining the operation",
-                        context.Title, ex.GetType().Name);
-                    return ActionResult.Pending("Credential journal lookup failed; unload will be retried.");
-                }
+                _logger.LogWarning("[{Title}] Retaining unload while its operation ID belongs to a pending credential rotation or the journal is unavailable", context.Title);
+                return ActionResult.Pending("The credential journal is unavailable or this operation ID belongs to a pending rotation; retry or use a separate ID.");
             }
             return await ExecuteActionAsync(repositoryApiClient, context, coD4xRconApi, settings, runtimeState, request, null, ct).ConfigureAwait(false);
         }
