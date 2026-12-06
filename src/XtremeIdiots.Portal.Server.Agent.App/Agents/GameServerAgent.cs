@@ -162,6 +162,7 @@ public sealed class GameServerAgent
         using var leaseCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var leaseRenewal = RenewServerLeaseAsync(leaseCancellation);
         ct = leaseCancellation.Token;
+        var tailerInitialized = false;
         try
         {
             ct.ThrowIfCancellationRequested();
@@ -192,6 +193,7 @@ public sealed class GameServerAgent
             };
 
             await _tailer.ConnectAsync(tailerConfig, startOffset, ct);
+            tailerInitialized = true;
             _tailContinuityVersion = _tailer.ContinuityVersion;
             await TrackPlaytimeSourceAsync(initialize: true, ct);
 
@@ -396,7 +398,10 @@ public sealed class GameServerAgent
             await leaseRenewal;
             // Save offset on shutdown with a 5-second timeout
             using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await SaveOffsetAsync(shutdownCts.Token);
+            if (tailerInitialized)
+            {
+                await SaveOffsetAsync(shutdownCts.Token);
+            }
             await _tailer.DisposeAsync();
 
             if (_playtimeProducer?.HasUnpersistedObservation == true)
