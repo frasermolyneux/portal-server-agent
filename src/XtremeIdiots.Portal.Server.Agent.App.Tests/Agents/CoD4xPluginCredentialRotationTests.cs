@@ -4,12 +4,87 @@ using Azure;
 
 using Microsoft.Extensions.Logging.Abstractions;
 
+using Moq;
+
 using XtremeIdiots.Portal.Server.Agent.App.Agents;
 
 namespace XtremeIdiots.Portal.Server.Agent.App.Tests.Agents;
 
 public class CoD4xPluginCredentialRotationTests
 {
+    [Fact]
+    public async Task UnloadCheck_DoesNotCreateJournalForLegacyServer()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId);
+        var journal = new Journal(serverId);
+
+        Assert.True(await Create(journal, api).CanUnloadAsync(serverId, "unload", CancellationToken.None));
+
+        Assert.Equal(0, journal.Acquires);
+        Assert.Null(journal.State.OperationId);
+        Assert.Equal(0, api.Writes);
+    }
+
+    [Fact]
+    public async Task UnloadCheck_AllowsCompletedRotationId()
+    {
+        var serverId = Guid.NewGuid();
+        var api = new Subscriptions(serverId);
+        var journal = CreateActiveJournal(serverId, api);
+        var before = journal.State;
+
+        Assert.True(await Create(journal, api).CanUnloadAsync(serverId, "previous", CancellationToken.None));
+
+        Assert.Equal(before, journal.State);
+        Assert.Equal(0, api.Writes);
+    }
+
+    [Fact]
+    public async Task UnloadCheck_WaitsWhenTheJournalIsLeased()
+    {
+        var serverId = Guid.NewGuid();
+        var journal = new Mock<IPluginCredentialJournal>(MockBehavior.Strict);
+        journal.Setup(x => x.ExistsAsync(serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        journal.Setup(x => x.TryAcquireAsync(serverId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IPluginCredentialJournalLease?)null);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions(),
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        Assert.False(await rotation.CanUnloadAsync(serverId, "unload", CancellationToken.None));
+        subscriptions.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task UnloadCheck_PropagatesLeaseLossAfterReading()
+    {
+        var serverId = Guid.NewGuid();
+        using var leaseCancellation = new CancellationTokenSource();
+        var lease = new Mock<IPluginCredentialJournalLease>();
+        lease.SetupGet(x => x.Token).Returns(leaseCancellation.Token);
+        lease.Setup(x => x.ReadAsync()).Returns(() =>
+        {
+            leaseCancellation.Cancel();
+            return Task.FromResult(new PluginCredentialSnapshot(new PluginCredentialState
+            {
+                ServerId = serverId,
+                OperationId = "other"
+            }, new ETag("current")));
+        });
+        lease.Setup(x => x.DisposeAsync()).Returns(ValueTask.CompletedTask);
+        var journal = new Mock<IPluginCredentialJournal>();
+        journal.Setup(x => x.ExistsAsync(serverId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        journal.Setup(x => x.TryAcquireAsync(serverId, It.IsAny<CancellationToken>())).ReturnsAsync(lease.Object);
+        var subscriptions = new Mock<IApiManagementPluginSubscriptions>(MockBehavior.Strict);
+        var rotation = new CoD4xPluginCredentialRotation(new CoD4xPluginCredentialOptions(),
+            journal.Object, subscriptions.Object, NullLogger<CoD4xPluginCredentialRotation>.Instance);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            rotation.CanUnloadAsync(serverId, "unload", CancellationToken.None));
+        subscriptions.VerifyNoOtherCalls();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

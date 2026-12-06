@@ -16,6 +16,7 @@ internal interface ICoD4xPluginCredentialRotation
 {
     bool Enabled { get; }
     Task<bool> HasJournalAsync(Guid serverId, CancellationToken ct);
+    Task<bool> CanUnloadAsync(Guid serverId, string operationId, CancellationToken ct);
     Task<PluginCredentialRotationResult> ExecuteAsync(
         Guid serverId, string operationId, string targetVersion,
         Func<PluginCredentialCandidate, CancellationToken, Task<string?>> install,
@@ -31,6 +32,25 @@ internal sealed class CoD4xPluginCredentialRotation(
 {
     public bool Enabled => options.Enabled;
     public Task<bool> HasJournalAsync(Guid serverId, CancellationToken ct) => journal.ExistsAsync(serverId, ct);
+
+    public async Task<bool> CanUnloadAsync(Guid serverId, string operationId, CancellationToken ct)
+    {
+        if (!await journal.ExistsAsync(serverId, ct).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        await using var lease = await journal.TryAcquireAsync(serverId, ct).ConfigureAwait(false);
+        if (lease is null)
+        {
+            return false;
+        }
+
+        var state = (await lease.ReadAsync().ConfigureAwait(false)).State;
+        lease.Token.ThrowIfCancellationRequested();
+        return state.Phase == CredentialRotationPhase.Complete ||
+            !string.Equals(state.OperationId, operationId, StringComparison.Ordinal);
+    }
 
     public async Task<PluginCredentialRotationResult> ExecuteAsync(
         Guid serverId, string operationId, string targetVersion,
