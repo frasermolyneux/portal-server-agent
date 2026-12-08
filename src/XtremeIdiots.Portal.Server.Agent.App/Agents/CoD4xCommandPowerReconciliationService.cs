@@ -26,22 +26,23 @@ public sealed class CoD4xCommandPowerReconciliationService(
         NumberHandling = JsonNumberHandling.AllowReadingFromString
     };
 
-    private static readonly Regex ColorCodeRegex = new(@"\^[0-9]", RegexOptions.Compiled);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+    private static readonly Regex ColorCodeRegex = new(@"\^[0-9]", RegexOptions.Compiled, RegexTimeout);
     private static readonly Regex CommandPowerLineRegex = new(
         @"^(?<command>\S+)\s+(?<power>\d{1,3})$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex CommandCountRegex = new(
         @"^(?<count>\d+) commands with specified power settings are shown$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex HiddenCountRegex = new(
         @"^\d+ commands are hidden because the required power level for those commands is set to 100 or 0$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex RegisteredCountRegex = new(
         @"^(?<count>\d+) commands$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex ChangeAcknowledgementRegex = new(
         @"^changed required power of cmd: (?<command>\S+) to new power: (?<power>\d{1,3})$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, RegexTimeout);
 
     public async Task ReconcileAsync(Guid serverId, string? gameType, CancellationToken ct = default)
     {
@@ -89,15 +90,26 @@ public sealed class CoD4xCommandPowerReconciliationService(
             if (desiredBuild.DesiredPowersByCommand.Any(desired =>
                     desired.Value < Cod4xCommandSettingsConstants.MaxPower && !currentPowers.ContainsKey(desired.Key)))
             {
-                var registeredResult = await coD4xRconApi.CmdList(serverId, ct).ConfigureAwait(false);
-                if (registeredResult.IsSuccess && registeredResult.Result?.Data is not null &&
-                    TryParseRegisteredCommands(registeredResult.Result.Data, out var parsedCommands))
+                try
                 {
-                    registeredCommands = parsedCommands;
+                    var registeredResult = await coD4xRconApi.CmdList(serverId, ct).ConfigureAwait(false);
+                    if (registeredResult.IsSuccess && registeredResult.Result?.Data is not null &&
+                        TryParseRegisteredCommands(registeredResult.Result.Data, out var parsedCommands))
+                    {
+                        registeredCommands = parsedCommands;
+                    }
+                    else
+                    {
+                        logger.LogWarning("CoD4x cmdlist failed or returned an incomplete or invalid listing for {ServerId}", serverId);
+                    }
                 }
-                else
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    logger.LogWarning("CoD4x cmdlist failed or returned an incomplete or invalid listing for {ServerId}", serverId);
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "CoD4x cmdlist failed for {ServerId}; unlisted commands remain unconfirmed", serverId);
                 }
             }
 

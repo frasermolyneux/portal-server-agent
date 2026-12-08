@@ -733,6 +733,37 @@ public class CoD4xCommandPowerReconciliationServiceTests
         VerifyChange("kick", 20, Times.Never());
     }
 
+    [Fact]
+    public async Task ReconcileAsync_ContinuesWithListedCommandsWhenRegistrationLookupThrows()
+    {
+        SetupGlobalSettings(new { schemaVersion = 1, enabled = true, commands = new { kick = new { minPower = 20 }, portalpluginhealth = new { minPower = 70 } } });
+        SetupServerSettingsNotFound();
+        SetupList(CommandList("kick 35"));
+        _mockCoD4xRconApi.Setup(x => x.CmdList(_serverId, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException("RCON timeout"));
+        SetupSuccessfulChanges();
+
+        await CreateService().ReconcileAsync(_serverId, nameof(GameType.CallOfDuty4x));
+
+        VerifyChange("kick", 20, Times.Once());
+        VerifyChange("portalpluginhealth", 70, Times.Never());
+    }
+
+    [Fact]
+    public async Task ReconcileAsync_PropagatesCancellationFromRegistrationLookup()
+    {
+        SetupGlobalSettings(new { schemaVersion = 1, enabled = true, commands = new { kick = new { minPower = 20 } } });
+        SetupServerSettingsNotFound();
+        SetupList(CommandList("serverinfo 1"));
+        using var cts = new CancellationTokenSource();
+        _mockCoD4xRconApi.Setup(x => x.CmdList(_serverId, It.IsAny<CancellationToken>()))
+            .Callback(() => cts.Cancel())
+            .ThrowsAsync(new OperationCanceledException());
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            CreateService().ReconcileAsync(_serverId, nameof(GameType.CallOfDuty4x), cts.Token));
+    }
+
     [Theory]
     [InlineData(2, true)]
     [InlineData(1, false)]
