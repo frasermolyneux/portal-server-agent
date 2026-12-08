@@ -35,6 +35,28 @@ values, leaving running agents on their previous settings. Effective changes
 restart affected agents through the existing orchestrator; the scheduled
 broadcast loop and startup announcement remain separate.
 
+## CoD4x command powers
+
+The shared catalogue supplies canonical names, aliases, legacy native registration
+defaults, and separate recommended powers. Recommendations are not runtime
+fallbacks or a settings migration. Enforcement is enabled when either the global
+or server document is enabled; enabled global entries apply first and enabled
+server entries override individual properties. Plugin commands are managed only
+when explicitly configured. Unverified `rotation` and `nextmap` and unknown
+commands are left untouched. Existing effective settings should be captured before
+applying the approved recommendations through the Portal settings flow.
+
+CoD4x omits power 0 and 100 commands from `AdminListCommands`. The agent uses a
+complete `cmdlist` response to confirm registration before re-enabling an
+unlisted command. An absent command, an unavailable or incomplete `cmdlist`, or
+an unlisted command whose desired power is 100 remains ambiguous and is
+reported rather than repeatedly changed. Incomplete or malformed power listings
+are not reconciled, and only a matching RCON acknowledgement counts as a
+successful change. The engine cannot raise `ministatus` above 1; incompatible
+settings are warned about and left unchanged. If either settings scope is
+unavailable or invalid, reconciliation waits rather than applying a partial
+configuration.
+
 ## CoD4x plugin Agent Name
 
 `agent.agentName` is the complete rendered, color-coded bot prefix, not a bare
