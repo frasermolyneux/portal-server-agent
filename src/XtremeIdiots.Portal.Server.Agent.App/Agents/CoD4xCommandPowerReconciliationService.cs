@@ -20,22 +20,29 @@ public sealed class CoD4xCommandPowerReconciliationService(
     ILogger<CoD4xCommandPowerReconciliationService> logger,
     IServerConfigProvider? configProvider = null) : ICoD4xCommandPowerReconciliationService
 {
-    private static readonly IReadOnlySet<string> extendedManagedCommands =
-        new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "portalpluginhealth"
-        };
-
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
         NumberHandling = JsonNumberHandling.AllowReadingFromString
     };
 
-    private static readonly Regex ColorCodeRegex = new(@"\^[0-9]", RegexOptions.Compiled);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+    private static readonly Regex ColorCodeRegex = new(@"\^[0-9]", RegexOptions.Compiled, RegexTimeout);
     private static readonly Regex CommandPowerLineRegex = new(
-        @"^(?<command>[A-Za-z0-9_]+)\s+(?<power>\d{1,3})$",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        @"^(?<command>\S+)\s+(?<power>\d{1,3})$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    private static readonly Regex CommandCountRegex = new(
+        @"^(?<count>\d+) commands with specified power settings are shown$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    private static readonly Regex HiddenCountRegex = new(
+        @"^\d+ commands are hidden because the required power level for those commands is set to 100 or 0$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    private static readonly Regex RegisteredCountRegex = new(
+        @"^(?<count>\d+) commands$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    private static readonly Regex ChangeAcknowledgementRegex = new(
+        @"^changed required power of cmd: (?<command>\S+) to new power: (?<power>\d{1,3})$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, RegexTimeout);
 
     public async Task ReconcileAsync(Guid serverId, string? gameType, CancellationToken ct = default)
     {
@@ -70,47 +77,62 @@ public sealed class CoD4xCommandPowerReconciliationService(
                 return;
             }
 
-            var currentPowers = ParseCurrentCommandPowers(commandListResult.Result.Data);
-            var builtInCanonicalCommands = Cod4xCommandSettingsConstants.BuiltInCommandMinPowerDefaults
-                .Select(static command => ResolveCanonicalCommand(command.Key))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            var managedExtendedCanonicalCommands = extendedManagedCommands
-                .Select(static command => ResolveCanonicalCommand(command))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!TryParseCurrentCommandPowers(commandListResult.Result.Data, out var currentPowers))
+            {
+                logger.LogWarning("CoD4x AdminListCommands returned an incomplete or invalid listing for {ServerId}", serverId);
+                return;
+            }
 
             var changedCount = 0;
-            var skippedAlreadyHiddenCount = 0;
-            var skippedCustomNotListedCount = 0;
+            var ambiguousCommands = new List<string>();
+            var failedCount = 0;
+            HashSet<string>? registeredCommands = null;
+            if (desiredBuild.DesiredPowersByCommand.Any(desired =>
+                    desired.Value < Cod4xCommandSettingsConstants.MaxPower && !currentPowers.ContainsKey(desired.Key)))
+            {
+                try
+                {
+                    var registeredResult = await coD4xRconApi.CmdList(serverId, ct).ConfigureAwait(false);
+                    if (registeredResult.IsSuccess && registeredResult.Result?.Data is not null &&
+                        TryParseRegisteredCommands(registeredResult.Result.Data, out var parsedCommands))
+                    {
+                        registeredCommands = parsedCommands;
+                    }
+                    else
+                    {
+                        logger.LogWarning("CoD4x cmdlist failed or returned an incomplete or invalid listing for {ServerId}", serverId);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "CoD4x cmdlist failed for {ServerId}; unlisted commands remain unconfirmed", serverId);
+                }
+            }
 
             foreach (var desired in desiredBuild.DesiredPowersByCommand.OrderBy(static x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 if (!currentPowers.TryGetValue(desired.Key, out var currentPower))
                 {
-                    // Commands at power 100 are hidden by AdminListCommands output.
-                    if (desired.Value >= Cod4xCommandSettingsConstants.MaxPower)
+                    if (desired.Value < Cod4xCommandSettingsConstants.MaxPower &&
+                        registeredCommands?.Contains(desired.Key) == true)
                     {
-                        skippedAlreadyHiddenCount++;
+                        if (await TrySetCommandPowerAsync(serverId, desired.Key, desired.Value, ct).ConfigureAwait(false))
+                        {
+                            changedCount++;
+                        }
+                        else
+                        {
+                            failedCount++;
+                        }
                         continue;
                     }
 
-                    // Built-in commands can be safely reconciled even when hidden from list output.
-                    // Extended managed commands (for example portalpluginhealth) are
-                    // reconciled as well so previously hidden commands can be re-enabled.
-                    var shouldTrySetMissingCommand = builtInCanonicalCommands.Contains(desired.Key)
-                        || managedExtendedCanonicalCommands.Contains(desired.Key);
-
-                    if (!shouldTrySetMissingCommand)
-                    {
-                        skippedCustomNotListedCount++;
-                        continue;
-                    }
-
-                    if (await TrySetCommandPowerAsync(serverId, desired.Key, desired.Value, ct).ConfigureAwait(false))
-                    {
-                        changedCount++;
-                    }
-
+                    // Power 0 and 100 are indistinguishable in AdminListCommands.
+                    ambiguousCommands.Add(desired.Key);
                     continue;
                 }
 
@@ -123,17 +145,25 @@ public sealed class CoD4xCommandPowerReconciliationService(
                 {
                     changedCount++;
                 }
+                else
+                {
+                    failedCount++;
+                }
             }
 
             logger.LogInformation(
-                "CoD4x command-power reconciliation for {ServerId}: desired={DesiredCount}, listed={ListedCount}, changed={ChangedCount}, ignoredUnknown={IgnoredUnknownCount}, skippedAlreadyHidden={SkippedAlreadyHiddenCount}, skippedCustomNotListed={SkippedCustomNotListedCount}",
+                "CoD4x command-power reconciliation for {ServerId}: desired={DesiredCount}, listed={ListedCount}, changed={ChangedCount}, ignoredUnmanaged={IgnoredUnknownCount}, ambiguousUnlisted={AmbiguousCommands}, failed={FailedCount}",
                 serverId,
                 desiredBuild.DesiredPowersByCommand.Count,
                 currentPowers.Count,
                 changedCount,
                 desiredBuild.IgnoredUnknownCommandCount,
-                skippedAlreadyHiddenCount,
-                skippedCustomNotListedCount);
+                string.Join(", ", ambiguousCommands),
+                failedCount);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -158,15 +188,17 @@ public sealed class CoD4xCommandPowerReconciliationService(
             globalFetch = await TryFetchCommandSettingsDocumentAsync(
                 () => repositoryApiClient.GlobalConfigurations.V1.GetConfiguration(Cod4xCommandSettingsConstants.Namespace, ct),
                 serverId,
-                "global").ConfigureAwait(false);
+                "global",
+                ct).ConfigureAwait(false);
 
             serverFetch = await TryFetchCommandSettingsDocumentAsync(
                 () => repositoryApiClient.GameServerConfigurations.V1.GetConfiguration(serverId, Cod4xCommandSettingsConstants.Namespace, ct),
                 serverId,
-                "server").ConfigureAwait(false);
+                "server",
+                ct).ConfigureAwait(false);
         }
 
-        if (!globalFetch.Success && !serverFetch.Success)
+        if (!globalFetch.Success || !serverFetch.Success)
         {
             return DesiredCommandPowerBuildResult.Failed();
         }
@@ -199,7 +231,6 @@ public sealed class CoD4xCommandPowerReconciliationService(
             ApplyOverrides(
                 globalFetch.Document,
                 rulesByCommand,
-                extendedManagedCommands,
                 ref ignoredUnknownCommandCount);
         }
 
@@ -208,16 +239,26 @@ public sealed class CoD4xCommandPowerReconciliationService(
             ApplyOverrides(
                 serverFetch.Document,
                 rulesByCommand,
-                extendedManagedCommands,
                 ref ignoredUnknownCommandCount);
         }
 
-        var desiredPowersByCommand = rulesByCommand.ToDictionary(
-            static x => x.Key,
-            static x => x.Value.Enabled
-                ? Math.Clamp(x.Value.MinPower, Cod4xCommandSettingsConstants.MinPower, Cod4xCommandSettingsConstants.MaxPower)
-                : Cod4xCommandSettingsConstants.MaxPower,
-            StringComparer.OrdinalIgnoreCase);
+        var desiredPowersByCommand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (command, rule) in rulesByCommand)
+        {
+            var power = rule.Enabled ? rule.MinPower : Cod4xCommandSettingsConstants.MaxPower;
+            var definition = Cod4xCommandCatalogueV1.Find(command)!;
+            if (power > definition.MaximumConfigurableMinPower)
+            {
+                logger.LogWarning(
+                    "CoD4x command-power setting for {ServerId} command {Command} exceeds its supported maximum {MaximumPower}; leaving it unchanged",
+                    serverId,
+                    command,
+                    definition.MaximumConfigurableMinPower);
+                continue;
+            }
+
+            desiredPowersByCommand.Add(command, power);
+        }
 
         return DesiredCommandPowerBuildResult.Enabled(desiredPowersByCommand, ignoredUnknownCommandCount);
     }
@@ -245,12 +286,17 @@ public sealed class CoD4xCommandPowerReconciliationService(
     private async Task<SettingsFetchResult> TryFetchCommandSettingsDocumentAsync(
         Func<Task<ApiResult<ConfigurationDto>>> fetch,
         Guid serverId,
-        string scope)
+        string scope,
+        CancellationToken ct)
     {
         ApiResult<ConfigurationDto> result;
         try
         {
             result = await fetch().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -322,7 +368,6 @@ public sealed class CoD4xCommandPowerReconciliationService(
     private static void ApplyOverrides(
         Cod4xCommandSettingsDocument? document,
         Dictionary<string, CommandPowerRule> rulesByCommand,
-        IReadOnlySet<string> managedExtendedCommands,
         ref int ignoredUnknownCommandCount)
     {
         if (document?.Commands is null)
@@ -332,15 +377,16 @@ public sealed class CoD4xCommandPowerReconciliationService(
 
         foreach (var commandOverride in document.Commands)
         {
-            var canonicalCommand = ResolveCanonicalCommand(commandOverride.Key);
+            var definition = Cod4xCommandCatalogueV1.Find(commandOverride.Key.Trim());
+            if (definition is null || definition.Provider == Cod4xCommandProvider.ExternalUnverified)
+            {
+                ignoredUnknownCommandCount++;
+                continue;
+            }
+
+            var canonicalCommand = definition.Name;
             if (!rulesByCommand.TryGetValue(canonicalCommand, out var currentRule))
             {
-                if (!managedExtendedCommands.Contains(canonicalCommand))
-                {
-                    ignoredUnknownCommandCount++;
-                    continue;
-                }
-
                 var extendedEntry = commandOverride.Value;
                 if (extendedEntry?.Enabled != false && extendedEntry?.MinPower is not int)
                 {
@@ -375,21 +421,19 @@ public sealed class CoD4xCommandPowerReconciliationService(
     private static string ResolveCanonicalCommand(string command)
     {
         var trimmed = command.Trim();
-        if (Cod4xCommandSettingsConstants.BuiltInCommandAliases.TryGetValue(trimmed, out var canonical))
-        {
-            return canonical;
-        }
-
-        return trimmed;
+        return Cod4xCommandCatalogueV1.Find(trimmed)?.Name ?? trimmed;
     }
 
-    private static Dictionary<string, int> ParseCurrentCommandPowers(string rawCommandList)
+    private static bool TryParseCurrentCommandPowers(string rawCommandList, out Dictionary<string, int> powersByCommand)
     {
-        var powersByCommand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        powersByCommand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var lines = rawCommandList.Split(
             ['\r', '\n'],
             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+        int? expectedCount = null;
+        var hiddenCountSeen = false;
+        var footerSeen = false;
         foreach (var rawLine in lines)
         {
             var line = ColorCodeRegex.Replace(rawLine, string.Empty).Trim();
@@ -398,25 +442,65 @@ public sealed class CoD4xCommandPowerReconciliationService(
                 continue;
             }
 
+            var countMatch = CommandCountRegex.Match(line);
+            if (countMatch.Success && expectedCount is null && int.TryParse(countMatch.Groups["count"].Value, out var count))
+            {
+                expectedCount = count;
+                continue;
+            }
+
+            if (expectedCount is not null && !hiddenCountSeen && HiddenCountRegex.IsMatch(line))
+            {
+                hiddenCountSeen = true;
+                continue;
+            }
+
+            if (hiddenCountSeen && !footerSeen && line == "Type cmdlist to get a complete list of all commands")
+            {
+                footerSeen = true;
+                continue;
+            }
+
             var match = CommandPowerLineRegex.Match(line);
-            if (!match.Success)
+            if (expectedCount is not null || !match.Success ||
+                !int.TryParse(match.Groups["power"].Value, out var power) ||
+                power is < 1 or > 99 ||
+                !powersByCommand.TryAdd(ResolveCanonicalCommand(match.Groups["command"].Value), power))
             {
-                continue;
+                return false;
             }
-
-            var command = ResolveCanonicalCommand(match.Groups["command"].Value);
-            if (!int.TryParse(match.Groups["power"].Value, out var power))
-            {
-                continue;
-            }
-
-            powersByCommand[command] = Math.Clamp(
-                power,
-                Cod4xCommandSettingsConstants.MinPower,
-                Cod4xCommandSettingsConstants.MaxPower);
         }
 
-        return powersByCommand;
+        return footerSeen && expectedCount == powersByCommand.Count;
+    }
+
+    private static bool TryParseRegisteredCommands(string rawCommandList, out HashSet<string> commands)
+    {
+        commands = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int? expectedCount = null;
+        foreach (var rawLine in rawCommandList.Split(
+                     ['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var line = ColorCodeRegex.Replace(rawLine, string.Empty).Trim();
+            if (line.Length == 0)
+            {
+                continue;
+            }
+
+            var countMatch = RegisteredCountRegex.Match(line);
+            if (countMatch.Success && expectedCount is null && int.TryParse(countMatch.Groups["count"].Value, out var count))
+            {
+                expectedCount = count;
+                continue;
+            }
+
+            if (expectedCount is not null || line.Any(char.IsWhiteSpace) || !commands.Add(line))
+            {
+                return false;
+            }
+        }
+
+        return expectedCount == commands.Count;
     }
 
     private async Task<bool> TrySetCommandPowerAsync(
@@ -444,12 +528,15 @@ public sealed class CoD4xCommandPowerReconciliationService(
             return false;
         }
 
-        var commandOutput = response.Result?.Data;
-        if (!string.IsNullOrWhiteSpace(commandOutput) &&
-            commandOutput.Contains("Failed to change power of cmd", StringComparison.OrdinalIgnoreCase))
+        var commandOutput = ColorCodeRegex.Replace(response.Result?.Data ?? string.Empty, string.Empty).Trim();
+        var acknowledgement = ChangeAcknowledgementRegex.Match(commandOutput);
+        if (!acknowledgement.Success ||
+            !string.Equals(ResolveCanonicalCommand(acknowledgement.Groups["command"].Value), command, StringComparison.OrdinalIgnoreCase) ||
+            !int.TryParse(acknowledgement.Groups["power"].Value, out var acknowledgedPower) ||
+            acknowledgedPower != minPower)
         {
             logger.LogWarning(
-                "AdminChangeCommandPower command output indicates failure for {ServerId} command {Command}: {Output}",
+                "AdminChangeCommandPower returned an invalid or unsuccessful acknowledgement for {ServerId} command {Command}: {Output}",
                 serverId,
                 command,
                 commandOutput);
