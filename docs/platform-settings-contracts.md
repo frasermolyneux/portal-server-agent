@@ -51,8 +51,9 @@ complete `cmdlist` response to confirm registration before re-enabling an
 unlisted command. An absent command, an unavailable or incomplete `cmdlist`, or
 an unlisted command whose desired power is 100 remains ambiguous and is
 reported rather than repeatedly changed. Incomplete or malformed power listings
-are not reconciled, and only a matching RCON acknowledgement counts as a
-successful change. The engine cannot raise `ministatus` above 1; incompatible
+are not reconciled, and only a matching RCON acknowledgement, optionally preceded
+by the engine's successful nvconfig load messages, counts as a successful change.
+The engine cannot raise `ministatus` above 1; incompatible
 settings are warned about and left unchanged. If either settings scope is
 unavailable or invalid, reconciliation waits rather than applying a partial
 configuration.
