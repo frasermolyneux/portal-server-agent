@@ -41,7 +41,7 @@ public sealed class CoD4xCommandPowerReconciliationService(
         @"^(?<count>\d+) commands$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex ChangeAcknowledgementRegex = new(
-        @"^changed required power of cmd: (?<command>\S+) to new power: (?<power>\d{1,3})$",
+        @"^(?:loading nvconfig_v3\.dat\r?\nLoaded nvconfig_v3\.dat 0 errors\r?\n)?changed required power of cmd: (?<command>\S+) to new power: (?<power>\d{1,3})$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, RegexTimeout);
 
     public async Task ReconcileAsync(Guid serverId, string? gameType, CancellationToken ct = default)

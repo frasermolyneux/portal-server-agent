@@ -800,11 +800,38 @@ public class CoD4xCommandPowerReconciliationServiceTests
     }
 
     [Theory]
+    [InlineData("changed required power of cmd: kick to new power: 20")]
+    [InlineData("loading nvconfig_v3.dat\nLoaded nvconfig_v3.dat 0 errors\nchanged required power of cmd: kick to new power: 20")]
+    [InlineData("^2loading nvconfig_v3.dat\r\nLoaded nvconfig_v3.dat 0 errors\r\nchanged required power of cmd: kick to new power: 20\r\n")]
+    public async Task ReconcileAsync_ReportsSuccessForMatchingChangeResponses(string output)
+    {
+        SetupGlobalSettings(new { schemaVersion = 1, enabled = true, commands = new { kick = new { minPower = 20 } } });
+        SetupServerSettingsNotFound();
+        SetupList(CommandList("kick 35"));
+        _mockCoD4xRconApi.Setup(x => x.AdminChangeCommandPower(_serverId, It.IsAny<CoD4xAdminChangeCommandPowerRequestDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResult<string>(HttpStatusCode.OK, new ApiResponse<string>(output)));
+        var logger = new Mock<ILogger<CoD4xCommandPowerReconciliationService>>();
+
+        await CreateService(logger: logger.Object).ReconcileAsync(_serverId, nameof(GameType.CallOfDuty4x));
+
+        Assert.Contains(logger.Invocations, invocation => invocation.Method.Name == nameof(ILogger.Log) &&
+            invocation.Arguments[2]?.ToString()?.Contains("changed=1", StringComparison.Ordinal) == true &&
+            invocation.Arguments[2]?.ToString()?.Contains("failed=0", StringComparison.Ordinal) == true);
+    }
+
+    [Theory]
     [InlineData("")]
     [InlineData("Failed to change power of cmd: kick Maybe this is not a valid command.")]
     [InlineData("changed required power")]
     [InlineData("changed required power of cmd: kick to new power: 50")]
     [InlineData("changed required power of cmd: map to new power: 20")]
+    [InlineData("loading nvconfig_v3.dat\nLoaded nvconfig_v3.dat 1 errors\nchanged required power of cmd: kick to new power: 20")]
+    [InlineData("loading nvconfig_v3.dat\nLoaded nvconfig_v3.dat 0 errors\nFailed to change power of cmd: kick Maybe this is not a valid command.")]
+    [InlineData("loading nvconfig_v3.dat\nLoaded nvconfig_v3.dat 0 errors\nchanged required power of cmd: map to new power: 20")]
+    [InlineData("loading nvconfig_v3.dat\nLoaded nvconfig_v3.dat 0 errors\nchanged required power of cmd: kick to new power: 50")]
+    [InlineData("loading nvconfig_v3.dat\nchanged required power of cmd: kick to new power: 20")]
+    [InlineData("loading nvconfig_v3.dat\nLoaded nvconfig_v3.dat 0 errors\nchanged required power of cmd: kick to new power: 20\nerror writing configuration")]
+    [InlineData("changed required power of cmd: kick to new power: 20\nchanged required power of cmd: kick to new power: 20")]
     public async Task ReconcileAsync_DoesNotReportSuccessForInvalidChangeResponses(string output)
     {
         SetupGlobalSettings(new { schemaVersion = 1, enabled = true, commands = new { kick = new { minPower = 20 } } });
