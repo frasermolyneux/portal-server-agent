@@ -34,7 +34,7 @@
     <PackageReference Include="XtremeIdiots.Portal.Integrations.Servers.Api.Client.V1" Version="4.1.96" />
     <PackageReference Include="XtremeIdiots.Portal.Repository.Api.Client.V1" Version="5.0.30" />
     <PackageReference Include="XtremeIdiots.Portal.Repository.Abstractions.V1" Version="5.0.30" />
-    <PackageReference Include="XtremeIdiots.Portal.Settings.Contracts.V1" Version="5.0.30" />
+    <PackageReference Include="XtremeIdiots.Portal.Settings.Contracts.V1" Version="5.0.32" />
     <PackageReference Include="XtremeIdiots.Portal.Server.Events.Abstractions.V1" Version="1.1.258" />
   </ItemGroup>
 
