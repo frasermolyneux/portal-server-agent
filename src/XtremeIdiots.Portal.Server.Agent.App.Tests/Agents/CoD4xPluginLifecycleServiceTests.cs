@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 
 using Azure;
+using Azure.Storage.Blobs;
 
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -18,7 +19,9 @@ using XtremeIdiots.Portal.Integrations.Servers.Abstractions.Interfaces.V1;
 using XtremeIdiots.Portal.Integrations.Servers.Abstractions.Models.V1.Rcon;
 using XtremeIdiots.Portal.Integrations.Servers.Api.Client.V1;
 using XtremeIdiots.Portal.Repository.Abstractions.Interfaces.V1;
+using XtremeIdiots.Portal.Repository.Abstractions.Constants.V1;
 using XtremeIdiots.Portal.Repository.Abstractions.Models.V1.Configurations;
+using XtremeIdiots.Portal.Repository.Abstractions.Models.V1.GameServers;
 using XtremeIdiots.Portal.Repository.Api.Client.V1;
 using XtremeIdiots.Portal.Server.Agent.App.Agents;
 using XtremeIdiots.Portal.Server.Agent.App.BanFiles;
@@ -39,6 +42,8 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
     };
 
     private readonly Mock<IRepositoryApiClient> _mockRepositoryApiClient = new();
+    private readonly Mock<IVersionedGameServersApi> _mockVersionedGameServersApi = new();
+    private readonly Mock<IGameServersApi> _mockGameServersApi = new();
     private readonly Mock<IVersionedGlobalConfigurationsApi> _mockVersionedGlobalConfigurationsApi = new();
     private readonly Mock<IGlobalConfigurationsApi> _mockGlobalConfigurationsApi = new();
     private readonly Mock<IVersionedGameServerConfigurationsApi> _mockVersionedGameServerConfigurationsApi = new();
@@ -51,6 +56,8 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
     private readonly TestLogger<CoD4xPluginLifecycleService> _logger = new();
     private readonly Guid _serverId = Guid.NewGuid();
     private readonly string? _previousArtifactRoot;
+    private readonly Dictionary<string, byte[]> _blobArtifacts = new(StringComparer.Ordinal);
+    private Func<BlobClient, CancellationToken, Task<Stream>>? _openArtifactOverride;
 
     public CoD4xPluginLifecycleServiceTests()
     {
@@ -61,6 +68,9 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
             .Returns(_mockVersionedGlobalConfigurationsApi.Object);
         _mockVersionedGlobalConfigurationsApi.Setup(x => x.V1)
             .Returns(_mockGlobalConfigurationsApi.Object);
+        _mockRepositoryApiClient.Setup(x => x.GameServers).Returns(_mockVersionedGameServersApi.Object);
+        _mockVersionedGameServersApi.Setup(x => x.V1).Returns(_mockGameServersApi.Object);
+        SetupServerPlatform(GameServerPlatform.Linux);
 
         _mockRepositoryApiClient.Setup(x => x.GameServerConfigurations)
             .Returns(_mockVersionedGameServerConfigurationsApi.Object);
@@ -2313,10 +2323,299 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
 
         Assert.NotNull(final.RuntimeState);
         Assert.Equal(Cod4xPluginOperationStatus.Failed, final.RuntimeState!.LastOperationStatus);
-        Assert.Contains("does not exist", final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("artifactStorageAccountName", final.RuntimeState.LastError, StringComparison.OrdinalIgnoreCase);
 
         _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         _mockCoD4xRconApi.Verify(x => x.LoadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_ExistingLocalArtifactWithoutBlobMetadataIsRejected()
+    {
+        var path = CreateTemporaryArtifact(".so");
+        try
+        {
+            SetupConfiguration(CreateArtifactRequest(path), addArtifactMetadata: false);
+
+            await CreateService().ExecuteAsync(CreateContext());
+
+            var persisted = GetPersistedSettings();
+            Assert.Equal(Cod4xPluginOperationStatus.Failed, persisted.RuntimeState?.LastOperationStatus);
+            Assert.Contains("artifactStorageAccountName", persisted.RuntimeState?.LastError);
+            _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+            _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally
+        {
+            TryDeleteFile(path);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_UsesBlobBytesWhenLocalArtifactIsReplaced()
+    {
+        var root = Path.Combine(TrustedArtifactRoot, $"case-{Guid.NewGuid():N}");
+        var path = GetManagedArtifactPath("1.2.3", root);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, "untrusted-local");
+        Environment.SetEnvironmentVariable(PluginArtifactRootEnvironmentVariable, root);
+        try
+        {
+            var settings = CreateArtifactRequest(path);
+            settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+            settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+            SetupConfiguration(settings, addArtifactMetadata: false);
+            var blobPath = Path.GetRelativePath(root, path).Replace('\\', '/');
+            _blobArtifacts[blobPath] = Encoding.UTF8.GetBytes("trusted-blob");
+            string? uploaded = null;
+            _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns(async (Stream stream, string remotePath, CancellationToken token) =>
+                {
+                    if (remotePath.EndsWith(".so", StringComparison.Ordinal))
+                    {
+                        File.WriteAllText(path, "replacement");
+                        using var reader = new StreamReader(stream, leaveOpen: true);
+                        uploaded = await reader.ReadToEndAsync(token);
+                    }
+                });
+
+            await CreateService().ExecuteAsync(CreateContext());
+
+            Assert.Equal("trusted-blob", uploaded);
+            Assert.Equal(Cod4xPluginOperationStatus.Succeeded, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(PluginArtifactRootEnvironmentVariable, TrustedArtifactRoot);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_DoesNotFollowArtifactSymlinks(bool directoryLink)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var root = Path.Combine(TrustedArtifactRoot, $"case-{Guid.NewGuid():N}");
+        var artifactPath = GetManagedArtifactPath("1.2.3", root);
+        var artifactDirectory = Path.GetDirectoryName(artifactPath)!;
+        var link = directoryLink ? artifactDirectory : artifactPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        Environment.SetEnvironmentVariable(PluginArtifactRootEnvironmentVariable, root);
+        var outsideDirectory = Path.Combine(Path.GetTempPath(), $"portal-artifact-outside-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(outsideDirectory);
+        var outsideFile = Path.Combine(outsideDirectory, "portal-cod4x-plugin.so");
+        File.WriteAllText(outsideFile, "outside");
+        try
+        {
+            if (directoryLink)
+            {
+                Directory.CreateSymbolicLink(link, outsideDirectory);
+            }
+            else
+            {
+                File.CreateSymbolicLink(link, outsideFile);
+            }
+
+            var settings = CreateArtifactRequest(artifactPath);
+            settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+            settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+            var blobPath = Path.GetRelativePath(root, artifactPath).Replace('\\', '/');
+            _blobArtifacts[blobPath] = Encoding.UTF8.GetBytes("trusted-blob");
+            SetupConfiguration(settings, addArtifactMetadata: false);
+            string? uploaded = null;
+            _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .Returns(async (Stream stream, string remotePath, CancellationToken token) =>
+                {
+                    if (remotePath.EndsWith(".so", StringComparison.Ordinal))
+                    {
+                        using var reader = new StreamReader(stream, leaveOpen: true);
+                        uploaded = await reader.ReadToEndAsync(token);
+                    }
+                });
+
+            await CreateService().ExecuteAsync(CreateContext());
+
+            Assert.Equal("trusted-blob", uploaded);
+            Assert.Equal("outside", File.ReadAllText(outsideFile));
+        }
+        finally
+        {
+            if (directoryLink)
+            {
+                Directory.Delete(link);
+            }
+            else
+            {
+                File.Delete(link);
+            }
+            File.Delete(outsideFile);
+            Directory.Delete(outsideDirectory);
+            Environment.SetEnvironmentVariable(PluginArtifactRootEnvironmentVariable, TrustedArtifactRoot);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_FailedDownloadDisposesPartialArtifactBeforeRetry()
+    {
+        var path = GetManagedArtifactPath("1.2.3");
+        var settings = CreateArtifactRequest(path);
+        settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+        settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+        SetupConfiguration(settings, addArtifactMetadata: false);
+        var partialStream = new InterruptingArtifactStream();
+        _openArtifactOverride = (_, _) => Task.FromResult<Stream>(partialStream);
+
+        await CreateService().ExecuteAsync(CreateContext());
+
+        Assert.False(partialStream.CanRead);
+        Assert.False(File.Exists(path));
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        _openArtifactOverride = null;
+        _blobArtifacts[Path.GetRelativePath(TrustedArtifactRoot, path).Replace('\\', '/')] = Encoding.UTF8.GetBytes("complete");
+        string? uploaded = null;
+        _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (Stream stream, string remotePath, CancellationToken token) =>
+            {
+                if (remotePath.EndsWith(".so", StringComparison.Ordinal))
+                {
+                    using var reader = new StreamReader(stream, leaveOpen: true);
+                    uploaded = await reader.ReadToEndAsync(token);
+                }
+            });
+
+        await CreateService().ExecuteAsync(CreateContext());
+
+        Assert.Equal("complete", uploaded);
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_EnforcesArtifactSizeLimit(bool oversized)
+    {
+        var path = GetManagedArtifactPath("1.2.3");
+        var settings = CreateArtifactRequest(path);
+        settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+        settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+        SetupConfiguration(settings, addArtifactMetadata: false);
+        var source = new TrackingArtifactStream(new byte[CoD4xPluginLifecycleService.MaxPluginArtifactBytes + (oversized ? 1024 : 0)]);
+        _openArtifactOverride = (_, _) => Task.FromResult<Stream>(source);
+        _mockCoD4xRconApi.Setup(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()))
+            .Callback(() => Assert.False(source.CanRead))
+            .ReturnsAsync(SuccessResult("unloaded"));
+        long? uploadedLength = null;
+        _mockRemoteFileClient.Setup(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((Stream stream, string remotePath, CancellationToken _) =>
+            {
+                if (remotePath.EndsWith(".so", StringComparison.Ordinal))
+                {
+                    uploadedLength = stream.Length;
+                    Assert.True(Assert.IsType<MemoryStream>(stream).Capacity <= CoD4xPluginLifecycleService.MaxPluginArtifactBytes);
+                }
+                return Task.CompletedTask;
+            });
+
+        await CreateService().ExecuteAsync(CreateContext());
+
+        Assert.False(source.CanRead);
+        Assert.Equal(CoD4xPluginLifecycleService.MaxPluginArtifactBytes + (oversized ? 1 : 0), source.BytesRead);
+        if (oversized)
+        {
+            Assert.Null(uploadedLength);
+            Assert.Contains("exceeds", GetPersistedSettings().RuntimeState?.LastError);
+            _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        else
+        {
+            Assert.Equal(CoD4xPluginLifecycleService.MaxPluginArtifactBytes, uploadedLength);
+            Assert.Equal(Cod4xPluginOperationStatus.Succeeded, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_CancelledDownloadDisposesSourceWithoutUnloading()
+    {
+        var path = GetManagedArtifactPath("1.2.3");
+        var settings = CreateArtifactRequest(path);
+        settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+        settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+        SetupConfiguration(settings, addArtifactMetadata: false);
+        using var cancellation = new CancellationTokenSource();
+        var source = new InterruptingArtifactStream(cancellation);
+        _openArtifactOverride = (_, _) => Task.FromResult<Stream>(source);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().ExecuteAsync(CreateContext(), cancellation.Token));
+
+        Assert.False(source.CanRead);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(Cod4xPluginOperationAction.Install, "version")]
+    [InlineData(Cod4xPluginOperationAction.Rollback, "version")]
+    [InlineData(Cod4xPluginOperationAction.Rollback, "platform")]
+    [InlineData(Cod4xPluginOperationAction.Rollback, "unknown")]
+    [InlineData(Cod4xPluginOperationAction.Rollback, "unavailable")]
+    public async Task ExecuteAsync_RejectsArtifactThatDoesNotMatchCurrentTarget(Cod4xPluginOperationAction action, string problem)
+    {
+        var path = GetManagedArtifactPath(problem == "version" ? "9.9.9" : "1.2.3");
+        var settings = CreateArtifactRequest(path);
+        settings.OperationRequest!.Action = action;
+        settings.RuntimeState = new Cod4xPluginRuntimeState { PreviousKnownGoodVersion = "1.2.3" };
+        settings.OperationRequest.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+        settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+        SetupConfiguration(settings, addArtifactMetadata: false);
+        if (problem == "platform")
+        {
+            SetupServerPlatform(GameServerPlatform.Windows);
+        }
+        else if (problem == "unknown")
+        {
+            SetupServerPlatform(GameServerPlatform.Unknown);
+        }
+        else if (problem == "unavailable")
+        {
+            _mockGameServersApi.Setup(x => x.GetGameServer(_serverId, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ApiResult<GameServerDto>(HttpStatusCode.ServiceUnavailable));
+        }
+
+        await CreateService().ExecuteAsync(CreateContext());
+
+        var persisted = GetPersistedSettings();
+        Assert.Equal(action == Cod4xPluginOperationAction.Rollback ? Cod4xPluginOperationStatus.RollbackFailed : Cod4xPluginOperationStatus.Failed,
+            persisted.RuntimeState?.LastOperationStatus);
+        Assert.Contains(problem == "version" ? "target version" : "platform", persisted.RuntimeState?.LastError, StringComparison.OrdinalIgnoreCase);
+        _mockCoD4xRconApi.Verify(x => x.UnloadPlugin(It.IsAny<Guid>(), It.IsAny<CoD4xPluginRequestDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DeploysMatchingWindowsArtifact()
+    {
+        var blobPath = "releases/1.2.3/windows/x86/portal-cod4x-plugin.dll";
+        var path = Path.Combine(TrustedArtifactRoot, blobPath.Replace('/', Path.DirectorySeparatorChar));
+        var settings = CreateArtifactRequest(path);
+        settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
+        settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
+        SetupConfiguration(settings, addArtifactMetadata: false);
+        SetupServerPlatform(GameServerPlatform.Windows);
+        _blobArtifacts[blobPath] = Encoding.UTF8.GetBytes("windows-blob");
+
+        await CreateService().ExecuteAsync(CreateContext());
+
+        Assert.Equal(Cod4xPluginOperationStatus.Succeeded, GetPersistedSettings().RuntimeState?.LastOperationStatus);
+        _mockRemoteFileClient.Verify(x => x.UploadAsync(It.IsAny<Stream>(), It.Is<string>(path => path.EndsWith(".dll", StringComparison.Ordinal)), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -3179,7 +3478,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
                     TargetVersion = "v0.5.1",
                     ExtensionData = new Dictionary<string, JsonElement>
                     {
-                        ["artifactPath"] = ToJsonElement(Path.Combine(blockedDirectory, "plugin.so")),
+                        ["artifactPath"] = ToJsonElement(GetManagedArtifactPath("v0.5.1")),
                         ["artifactStorageAccountName"] = ToJsonElement("storcod4xartifacts"),
                         ["artifactContainerName"] = ToJsonElement("plugin-artifacts")
                     }
@@ -4287,13 +4586,76 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
 
         var serviceProvider = services.BuildServiceProvider();
         var scopeFactory = serviceProvider.GetRequiredService<IServiceScopeFactory>();
-        return new CoD4xPluginLifecycleService(scopeFactory, _mockRemoteOpsSessionCoordinator.Object, configuration, _logger);
+        return new CoD4xPluginLifecycleService(scopeFactory, _mockRemoteOpsSessionCoordinator.Object, configuration, _logger,
+            DownloadTestArtifactAsync);
     }
 
-    private void SetupConfiguration(Cod4xPluginSettingsDocument settings)
+    private Task<Stream> DownloadTestArtifactAsync(BlobClient blob, CancellationToken ct)
     {
+        if (_openArtifactOverride is not null)
+        {
+            return _openArtifactOverride(blob, ct);
+        }
+
+        if (!_blobArtifacts.TryGetValue(blob.Name, out var bytes))
+        {
+            throw new RequestFailedException(404, "Test artifact not found.");
+        }
+
+        return Task.FromResult<Stream>(new MemoryStream(bytes, writable: false));
+    }
+
+    private static Cod4xPluginSettingsDocument CreateArtifactRequest(string path) => new()
+    {
+        Enabled = true,
+        OperationRequest = new Cod4xPluginOperationRequest
+        {
+            OperationId = "test-artifact",
+            Action = Cod4xPluginOperationAction.Install,
+            TargetVersion = "1.2.3",
+            ExtensionData = CreateExtensionData("artifactPath", path)
+        }
+    };
+
+    private static string GetManagedArtifactPath(string version, string? root = null) =>
+        Path.Combine(root ?? TrustedArtifactRoot, "releases", version, "linux", "x86", "portal-cod4x-plugin.so");
+
+    private void SetupConfiguration(Cod4xPluginSettingsDocument settings, bool addArtifactMetadata = true)
+    {
+        var extensionData = settings.OperationRequest?.ExtensionData;
+        if (addArtifactMetadata && extensionData is not null
+            && extensionData.TryGetValue("artifactPath", out var pathElement)
+            && pathElement.ValueKind == JsonValueKind.String
+            && pathElement.GetString() is { } path && File.Exists(path))
+        {
+            var relativePath = Path.GetRelativePath(TrustedArtifactRoot, path);
+            if (!relativePath.StartsWith("..", StringComparison.Ordinal))
+            {
+                var version = settings.OperationRequest!.Action == Cod4xPluginOperationAction.Rollback
+                    ? settings.RuntimeState?.PreviousKnownGoodVersion
+                    : settings.OperationRequest.TargetVersion;
+                if (!string.IsNullOrWhiteSpace(version) && Path.GetExtension(path) == ".so")
+                {
+                    var blobPath = $"releases/{version}/linux/x86/portal-cod4x-plugin.so";
+                    _blobArtifacts[blobPath] = File.ReadAllBytes(path);
+                    extensionData["artifactPath"] = ToJsonElement(Path.Combine(TrustedArtifactRoot, blobPath.Replace('/', Path.DirectorySeparatorChar)));
+                }
+            }
+            extensionData.TryAdd("artifactStorageAccountName", ToJsonElement("testartifacts"));
+            extensionData.TryAdd("artifactContainerName", ToJsonElement("plugin-artifacts"));
+        }
+
         _mockGameServerConfigurationsApi.Setup(x => x.GetConfigurations(_serverId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(BuildConfigurationsResult(settings));
+    }
+
+    private void SetupServerPlatform(GameServerPlatform platform)
+    {
+        var server = new GameServerDto();
+        typeof(GameServerDto).GetProperty(nameof(GameServerDto.GameServerId))!.SetValue(server, _serverId);
+        typeof(GameServerDto).GetProperty(nameof(GameServerDto.Platform))!.SetValue(server, platform);
+        _mockGameServersApi.Setup(x => x.GetGameServer(_serverId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResult<GameServerDto>(HttpStatusCode.OK, new ApiResponse<GameServerDto>(server)));
     }
 
     private static ApiResult<CollectionModel<ConfigurationDto>> BuildConfigurationsResult(Cod4xPluginSettingsDocument settings)
@@ -4424,6 +4786,37 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         if (File.Exists(path))
         {
             File.Delete(path);
+        }
+    }
+
+    private sealed class TrackingArtifactStream(byte[] content) : MemoryStream(content, writable: false)
+    {
+        public int BytesRead { get; private set; }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var count = await base.ReadAsync(buffer, cancellationToken);
+            BytesRead += count;
+            return count;
+        }
+    }
+
+    private sealed class InterruptingArtifactStream(CancellationTokenSource? cancellation = null)
+        : MemoryStream(Encoding.UTF8.GetBytes("partial"), writable: false)
+    {
+        private bool _read;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_read)
+            {
+                _read = true;
+                return base.ReadAsync(buffer, cancellationToken);
+            }
+
+            cancellation?.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException("Download interrupted");
         }
     }
 
