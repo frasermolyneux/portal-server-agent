@@ -2507,7 +2507,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
             return ArtifactStageResult.Success(stream);
         }
-        catch (Exception ex) when (ex is RequestFailedException or CredentialUnavailableException or AuthenticationFailedException or IOException or UnauthorizedAccessException or UriFormatException)
+        catch (Exception ex) when (ex is RequestFailedException or CredentialUnavailableException or AuthenticationFailedException or IOException or HttpRequestException or UnauthorizedAccessException or UriFormatException)
         {
             _logger.LogWarning(
                 ex,

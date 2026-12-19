@@ -2461,15 +2461,17 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task ExecuteAsync_FailedDownloadDisposesPartialArtifactBeforeRetry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteAsync_FailedDownloadDisposesPartialArtifactBeforeRetry(bool httpFailure)
     {
         var path = GetManagedArtifactPath("1.2.3");
         var settings = CreateArtifactRequest(path);
         settings.OperationRequest!.ExtensionData!["artifactStorageAccountName"] = ToJsonElement("testartifacts");
         settings.OperationRequest.ExtensionData["artifactContainerName"] = ToJsonElement("plugin-artifacts");
         SetupConfiguration(settings, addArtifactMetadata: false);
-        var partialStream = new InterruptingArtifactStream();
+        var partialStream = new InterruptingArtifactStream(httpFailure: httpFailure);
         _openArtifactOverride = (_, _) => Task.FromResult<Stream>(partialStream);
 
         await CreateService().ExecuteAsync(CreateContext());
@@ -4801,7 +4803,7 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
         }
     }
 
-    private sealed class InterruptingArtifactStream(CancellationTokenSource? cancellation = null)
+    private sealed class InterruptingArtifactStream(CancellationTokenSource? cancellation = null, bool httpFailure = false)
         : MemoryStream(Encoding.UTF8.GetBytes("partial"), writable: false)
     {
         private bool _read;
@@ -4816,6 +4818,10 @@ public class CoD4xPluginLifecycleServiceTests : IDisposable
 
             cancellation?.Cancel();
             cancellationToken.ThrowIfCancellationRequested();
+            if (httpFailure)
+            {
+                throw new HttpRequestException("Download interrupted");
+            }
             throw new IOException("Download interrupted");
         }
     }
