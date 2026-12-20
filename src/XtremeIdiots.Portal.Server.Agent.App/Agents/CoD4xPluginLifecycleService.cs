@@ -21,6 +21,7 @@ using MX.Api.Abstractions;
 using XtremeIdiots.Portal.Integrations.Servers.Abstractions.Interfaces.V1;
 using XtremeIdiots.Portal.Integrations.Servers.Abstractions.Models.V1.Rcon;
 using XtremeIdiots.Portal.Integrations.Servers.Api.Client.V1;
+using XtremeIdiots.Portal.Repository.Abstractions.Constants.V1;
 using XtremeIdiots.Portal.Repository.Abstractions.Models.V1.Configurations;
 using XtremeIdiots.Portal.Repository.Api.Client.V1;
 using XtremeIdiots.Portal.Server.Agent.App.BanFiles;
@@ -37,6 +38,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
     private const string PluginConfigFileName = "portal-cod4x-plugin.config.json";
     private const string AgentNameFileName = "portal-cod4x-plugin.agent-name.json";
     private const string PluginArtifactRootEnvironmentVariable = "PORTAL_COD4X_PLUGIN_ARTIFACT_ROOT";
+    internal const int MaxPluginArtifactBytes = 8 * 1024 * 1024;
     private static readonly string DefaultPluginArtifactRoot = Path.Combine(Path.GetTempPath(), "portal-cod4x-plugin-artifacts");
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -50,6 +52,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
     private readonly IRemoteOpsSessionCoordinator _remoteOpsSessionCoordinator;
     private readonly IConfiguration _configuration;
     private readonly ILogger<CoD4xPluginLifecycleService> _logger;
+    private readonly Func<BlobClient, CancellationToken, Task<Stream>> _openArtifactAsync;
     private readonly ConcurrentDictionary<Guid, string> _inFlightOperations = new();
     private readonly ConcurrentDictionary<Guid, (string Path, string AgentName, string Transport, string Host, int Port, string Username)> _publishedAgentNames = new();
 
@@ -88,11 +91,23 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         IRemoteOpsSessionCoordinator remoteOpsSessionCoordinator,
         IConfiguration configuration,
         ILogger<CoD4xPluginLifecycleService> logger)
+        : this(scopeFactory, remoteOpsSessionCoordinator, configuration, logger,
+            static async (blob, ct) => (await blob.DownloadStreamingAsync(cancellationToken: ct).ConfigureAwait(false)).Value.Content)
+    {
+    }
+
+    internal CoD4xPluginLifecycleService(
+        IServiceScopeFactory scopeFactory,
+        IRemoteOpsSessionCoordinator remoteOpsSessionCoordinator,
+        IConfiguration configuration,
+        ILogger<CoD4xPluginLifecycleService> logger,
+        Func<BlobClient, CancellationToken, Task<Stream>> openArtifactAsync)
     {
         _scopeFactory = scopeFactory ?? throw new ArgumentNullException(nameof(scopeFactory));
         _remoteOpsSessionCoordinator = remoteOpsSessionCoordinator ?? throw new ArgumentNullException(nameof(remoteOpsSessionCoordinator));
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _openArtifactAsync = openArtifactAsync ?? throw new ArgumentNullException(nameof(openArtifactAsync));
     }
 
     public async Task ExecuteAsync(ServerContext context, CancellationToken ct = default)
@@ -664,7 +679,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 rolloutStage: rolloutDecision.Stage, rolloutGatePassed: false);
             pauseReason = "rollout gate";
         }
-        else if (!TryResolvePluginArtifact(settings, request, out _, out _, out _, out var artifactError))
+        else if (!TryResolvePluginArtifact(settings, request, targetVersion, out _, out _, out _, out var artifactError))
         {
             validationFailure = ActionResult.Failure(artifactError);
         }
@@ -1236,26 +1251,32 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         PluginCredentialCandidate? credential,
         CancellationToken ct)
     {
-        if (!TryResolvePluginArtifact(settings, request, out var artifactPath, out var rootDirectory, out var extension, out var artifactError))
+        if (!TryResolvePluginArtifact(settings, request, version, out var artifactPath, out var rootDirectory, out var extension, out var artifactError))
         {
             _logger.LogWarning("[{Title}] Invalid plugin artifact request; check the path, extension, plugin root and blob metadata", context.Title);
             return ActionResult.Failure(artifactError);
         }
 
-        if (!File.Exists(artifactPath))
+        var serverResult = await repositoryApiClient.GameServers.V1.GetGameServer(context.ServerId, ct).ConfigureAwait(false);
+        if (!serverResult.IsSuccess || serverResult.Result?.Data is not { } server
+            || server.GameServerId != context.ServerId)
         {
-            var stageResult = await TryStageArtifactFromBlobAsync(request, artifactPath, ct).ConfigureAwait(false);
-            if (!stageResult.IsSuccess)
-            {
-                _logger.LogWarning("[{Title}] Plugin artifact staging did not complete; the operation can be retried", context.Title);
-                return ActionResult.Failure($"Plugin artifact path '{artifactPath}' does not exist. {stageResult.ErrorMessage}");
-            }
-
-            if (!File.Exists(artifactPath))
-            {
-                return ActionResult.Failure($"Plugin artifact path '{artifactPath}' does not exist after staging attempt.");
-            }
+            return ActionResult.Failure("Unable to verify the game server platform for the plugin artifact.");
         }
+
+        if (!TryValidateArtifactTarget(request, artifactPath, version, server.Platform, out artifactError))
+        {
+            return ActionResult.Failure(artifactError);
+        }
+
+        var stageResult = await TryStageArtifactFromBlobAsync(request, artifactPath, ct).ConfigureAwait(false);
+        if (stageResult.Stream is null)
+        {
+            _logger.LogWarning("[{Title}] Plugin artifact staging did not complete; the operation can be retried", context.Title);
+            return ActionResult.Failure(stageResult.ErrorMessage);
+        }
+
+        await using var artifactStream = stageResult.Stream;
 
         var portalPluginHealthRuntimeConfig = await ResolvePortalPluginHealthCommandRuntimeConfigAsync(
                 repositoryApiClient,
@@ -1300,7 +1321,6 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                     await using var configStream = new MemoryStream(Encoding.UTF8.GetBytes(runtimeConfigPayload));
                     await remoteFileClient.UploadAsync(configStream, remoteConfigPath, token).ConfigureAwait(false);
 
-                    await using var artifactStream = File.OpenRead(artifactPath);
                     await remoteFileClient.UploadAsync(artifactStream, remotePluginPath, token).ConfigureAwait(false);
                 },
                 ct).ConfigureAwait(false);
@@ -2289,6 +2309,7 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
     private static bool TryResolvePluginArtifact(
         Cod4xPluginSettingsDocument settings,
         Cod4xPluginOperationRequest request,
+        string version,
         out string artifactPath,
         out string rootDirectory,
         out string extension,
@@ -2302,11 +2323,44 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         {
             return false;
         }
-        if (!File.Exists(artifactPath) && !TryResolveArtifactBlobReference(request, artifactPath, out _, out error))
+        return TryValidateArtifactTarget(request, artifactPath, version, null, out error);
+    }
+
+    private static bool TryValidateArtifactTarget(
+        Cod4xPluginOperationRequest request,
+        string artifactPath,
+        string version,
+        GameServerPlatform? serverPlatform,
+        out string error)
+    {
+        if (!TryResolveArtifactBlobReference(request, artifactPath, out var blob, out error))
         {
-            error = $"Plugin artifact path '{artifactPath}' does not exist. {error}";
             return false;
         }
+
+        var segments = blob.BlobPath.Split('/');
+        if (segments.Length != 5
+            || segments[0] != "releases"
+            || !string.Equals(segments[1], version, StringComparison.Ordinal)
+            || segments[3] != "x86")
+        {
+            error = "Plugin artifact blob path does not match the effective target version and release layout.";
+            return false;
+        }
+
+        var artifactPlatform = (segments[2], segments[4]) switch
+        {
+            ("linux", "portal-cod4x-plugin.so") => GameServerPlatform.Linux,
+            ("windows", "portal-cod4x-plugin.dll") => GameServerPlatform.Windows,
+            _ => GameServerPlatform.Unknown
+        };
+        if (artifactPlatform == GameServerPlatform.Unknown
+            || (serverPlatform.HasValue && serverPlatform.Value != artifactPlatform))
+        {
+            error = "Plugin artifact blob path does not match the game server platform.";
+            return false;
+        }
+
         return true;
     }
 
@@ -2396,14 +2450,6 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
 
         try
         {
-            var localDirectory = Path.GetDirectoryName(artifactPath);
-            if (string.IsNullOrWhiteSpace(localDirectory))
-            {
-                return ArtifactStageResult.Failure("Artifact local directory could not be determined.");
-            }
-
-            Directory.CreateDirectory(localDirectory);
-
             var credential = new DefaultAzureCredential(new DefaultAzureCredentialOptions
             {
                 ManagedIdentityClientId = Environment.GetEnvironmentVariable("AZURE_CLIENT_ID")
@@ -2415,25 +2461,53 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
                 .GetBlobContainerClient(blobReference.ContainerName)
                 .GetBlobClient(blobReference.BlobPath);
 
-            var existsResponse = await blobClient.ExistsAsync(ct).ConfigureAwait(false);
-            if (!existsResponse.Value)
+            var stream = new MemoryStream();
+            try
             {
-                return ArtifactStageResult.Failure(
-                    $"Artifact blob '{blobReference.BlobPath}' was not found in container '{blobReference.ContainerName}' on storage account '{blobReference.StorageAccountName}'.");
+                await using var source = await _openArtifactAsync(blobClient, ct).ConfigureAwait(false);
+                var buffer = new byte[64 * 1024];
+                while (true)
+                {
+                    var remaining = MaxPluginArtifactBytes - (int)stream.Length;
+                    var count = await source.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, remaining + 1)), ct).ConfigureAwait(false);
+                    if (count == 0)
+                    {
+                        break;
+                    }
+
+                    if (count > remaining)
+                    {
+                        await stream.DisposeAsync().ConfigureAwait(false);
+                        return ArtifactStageResult.Failure($"Artifact staging failed: blob exceeds the {MaxPluginArtifactBytes}-byte limit.");
+                    }
+
+                    var requiredCapacity = (int)stream.Length + count;
+                    if (requiredCapacity > stream.Capacity)
+                    {
+                        stream.Capacity = Math.Min(MaxPluginArtifactBytes, Math.Max(requiredCapacity, Math.Max(stream.Capacity * 2, 256)));
+                    }
+
+                    await stream.WriteAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
+                }
+
+                stream.Position = 0;
+            }
+            catch
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
 
-            await blobClient.DownloadToAsync(artifactPath, ct).ConfigureAwait(false);
-
             _logger.LogInformation(
-                "Staged CoD4x artifact blob {BlobPath} from storage account {StorageAccountName} container {ContainerName} to {ArtifactPath}",
+                "Staged CoD4x artifact blob {BlobPath} from storage account {StorageAccountName} container {ContainerName} for {ArtifactPath}",
                 blobReference.BlobPath,
                 blobReference.StorageAccountName,
                 blobReference.ContainerName,
                 artifactPath);
 
-            return ArtifactStageResult.Success();
+            return ArtifactStageResult.Success(stream);
         }
-        catch (Exception ex) when (ex is RequestFailedException or CredentialUnavailableException or AuthenticationFailedException or IOException or UnauthorizedAccessException or UriFormatException)
+        catch (Exception ex) when (ex is RequestFailedException or CredentialUnavailableException or AuthenticationFailedException or IOException or HttpRequestException or UnauthorizedAccessException or UriFormatException)
         {
             _logger.LogWarning(
                 ex,
@@ -3503,9 +3577,9 @@ public sealed class CoD4xPluginLifecycleService : ICoD4xPluginLifecycleService
         string ContainerName,
         string BlobPath);
 
-    private readonly record struct ArtifactStageResult(bool IsSuccess, string ErrorMessage)
+    private readonly record struct ArtifactStageResult(Stream? Stream, string ErrorMessage)
     {
-        public static ArtifactStageResult Success() => new(true, string.Empty);
-        public static ArtifactStageResult Failure(string errorMessage) => new(false, errorMessage);
+        public static ArtifactStageResult Success(Stream stream) => new(stream, string.Empty);
+        public static ArtifactStageResult Failure(string errorMessage) => new(null, errorMessage);
     }
 }

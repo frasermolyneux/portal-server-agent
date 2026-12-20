@@ -59,6 +59,20 @@ occupants. Log timestamps and slot/GUID checks cannot prove atomic connection
 identity; downstream admission and enforcement must recheck the live occupant.
 CoD4x plugin-source mode retains ownership of its own events.
 
+CoD4x plugin install and rollback requests require `artifactPath`,
+`artifactStorageAccountName`, and `artifactContainerName`; an optional
+`artifactBlobPath` must exactly match the path relative to the agent's configured
+`PORTAL_COD4X_PLUGIN_ARTIFACT_ROOT` (default `/tmp/portal-cod4x-plugin-artifacts`).
+The path is a blob identifier, not a local artifact source. The managed identity
+must have access to the blob. Blobs over 8 MiB are rejected; each concurrent
+operation buffers its artifact in memory before unloading the plugin. Configure
+the producer and agent with matching roots. Blob paths must use
+`releases/{version}/{linux|windows}/x86/portal-cod4x-plugin.{so|dll}` and match
+the effective operation version and current Repository server platform; a failed
+platform lookup prevents deployment. Deploy producers that supply these fields
+for rollback before deploying agent enforcement. Local-only artifact requests
+are no longer supported.
+
 ## Process health
 
 The monitoring-owned contract mirrored under `src/contract/` publishes bounded
