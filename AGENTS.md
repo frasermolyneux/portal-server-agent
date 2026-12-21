@@ -74,7 +74,9 @@ Follow the [PR Verify event matrix](README.md#pr-verification-and-deployment).
 Keep `build-and-test` exclusive to real non-draft source validation in PR Verify.
 Route label additions through PR Controls, not the required check workflow.
 Adding `run-prd-plan` must verify that validation for the exact merge with
-`actions: read` only; never substitute a label build or a skipped check. Use
+`actions: read` only; never substitute a label build or a skipped check.
+Re-run all PR Controls jobs for a label-plan retry. Keep the same-attempt
+receipt check and live PR, label, head and merge checks before Terraform. Use
 `deploy-dev` only for an intended Dev deployment, not to exercise CI. Keep
 Terraform and deployment jobs outside source-build cancellation.
 
