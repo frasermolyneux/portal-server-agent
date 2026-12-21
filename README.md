@@ -97,14 +97,20 @@ handles label additions separately so they cannot replace source checks.
 | Draft, unrelated label addition or label removal | None | None | None |
 
 Dev apply and deployment exclude Dependabot PRs. Plans and deployments require
-successful validation. A label removal changes future source events; it does
-not cancel work already running.
+successful validation. Removing a label starts no work and does not cancel
+Terraform already running.
 
 Wait for the latest non-draft source `build-and-test` to succeed before adding
 `run-prd-plan`. The read-only verifier must match the exact tested PR merge.
 Missing, stale, skipped, cancelled or failed validation cannot authorize a
 plan. A label run cannot refresh a required check. If the merge changed,
 validate the updated branch through a source event.
+
+After entering the Production queue slot, every production plan rechecks that
+the PR is open, non-draft and still has `run-prd-plan` on the same head and
+tested merge. A removed label or unreadable PR blocks the plan. To retry a
+label-requested plan, **re-run all PR Controls jobs**. A partial retry cannot
+reuse verification from a previous attempt.
 
 Development is ephemeral: [Destroy Development](.github/workflows/destroy-development.yml)
 is scheduled daily at 23:00 UTC. A plan does not recreate it. Use `deploy-dev`

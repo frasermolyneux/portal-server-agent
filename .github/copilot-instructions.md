@@ -28,6 +28,8 @@ select the relevant validation commands documented in `AGENTS.md`.
 Follow the [PR Verify event matrix](../README.md#pr-verification-and-deployment).
 Do not toggle labels to refresh required checks. Adding `run-prd-plan` verifies
 the exact tested merge without rebuilding; `deploy-dev` applies and deploys.
+Retry a label-requested production plan by re-running all PR Controls jobs,
+not just the failed job.
 
 ## Terraform toolchain
 
