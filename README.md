@@ -83,6 +83,36 @@ failure, overdue delivery and import convergence. Publication acknowledgement is
 not database persistence. Individual server failures remain aggregate Degraded;
 operational per-server detail stays in Portal. Missing or stale inventory is Unknown.
 
+## PR verification and deployment
+
+[PR Verify](.github/workflows/pr-verify.yml) runs on `opened`, `synchronize`,
+`reopened` and `ready_for_review`. [PR Controls](.github/workflows/pr-controls.yml)
+handles label additions separately so they cannot replace source checks.
+
+| Event | Validation | Development | Production |
+| --- | --- | --- | --- |
+| Non-draft source event | Required `build-and-test` and test summary | Plan by default; with `deploy-dev`, plan, apply and deploy instead | Plan if `run-prd-plan` is present |
+| Add `deploy-dev` | Separate same-run build and tests, no PR test summary | Plan, apply and deploy | None, even with `run-prd-plan` present |
+| Add `run-prd-plan` | Verify prior source build only; no new build or test summary | None, even with `deploy-dev` present | Plan only after verification |
+| Draft, unrelated label addition or label removal | None | None | None |
+
+Dev apply and deployment exclude Dependabot PRs. Plans and deployments require
+successful validation. A label removal changes future source events; it does
+not cancel work already running.
+
+Wait for the latest non-draft source `build-and-test` to succeed before adding
+`run-prd-plan`. The read-only verifier must match the exact tested PR merge.
+Missing, stale, skipped, cancelled or failed validation cannot authorize a
+plan. A label run cannot refresh a required check. If the merge changed,
+validate the updated branch through a source event.
+
+Development is ephemeral: [Destroy Development](.github/workflows/destroy-development.yml)
+is scheduled daily at 23:00 UTC. A plan does not recreate it. Use `deploy-dev`
+or dispatch [Deploy Dev](.github/workflows/deploy-dev.yml) only when a deployment
+is intended. [Deploy Prd](.github/workflows/deploy-prd.yml) runs on `main`
+pushes changing `src/**` or `terraform/**`, on its schedule or by dispatch.
+Workflow and documentation changes alone do not trigger a production deployment.
+
 ## Contributing
 
 Please read the [contributing](CONTRIBUTING.md) guidance; this is a learning and development project.
