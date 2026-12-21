@@ -21,7 +21,7 @@ resource "azurerm_container_app" "app" {
 
     container {
       name   = "server-agent"
-      image  = "mcr.microsoft.com/dotnet/runtime:9.0"
+      image  = "mcr.microsoft.com/dotnet/runtime:11.0"
       cpu    = 0.25
       memory = "0.5Gi"
 
