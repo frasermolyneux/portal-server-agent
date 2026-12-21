@@ -1,6 +1,6 @@
 # Copilot Instructions
 
-This repository is a .NET 10 worker that runs in Azure Container Apps. It manages
+This repository is a .NET 11 worker that runs in Azure Container Apps. It manages
 one agent per configured game server, tails logs over FTP/SFTP, parses game events,
 and publishes the shared event contracts to Azure Service Bus.
 

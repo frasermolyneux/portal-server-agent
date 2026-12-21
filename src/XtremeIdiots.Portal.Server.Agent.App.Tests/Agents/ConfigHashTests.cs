@@ -40,7 +40,7 @@ public class ConfigHashTests
         // Arrange
         var configs1 = CreateSampleConfigs();
         var configs2 = CreateSampleConfigs();
-        configs2["ftp"]["password"] = JsonDocument.Parse("\"newpass\"").RootElement;
+        configs2["ftp"]["password"] = JsonElement.Parse("\"newpass\"");
 
         // Act
         var hash1 = RepositoryServerConfigProvider.ComputeConfigHash(configs1);
@@ -58,7 +58,7 @@ public class ConfigHashTests
         var configs2 = CreateSampleConfigs();
         configs2["banfiles"] = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase)
         {
-            ["checkIntervalSeconds"] = JsonDocument.Parse("60").RootElement
+            ["checkIntervalSeconds"] = JsonElement.Parse("60")
         };
 
         // Act
@@ -77,12 +77,12 @@ public class ConfigHashTests
         {
             ["ftp"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["hostname"] = JsonDocument.Parse("\"ftp.example.com\"").RootElement,
-                ["port"] = JsonDocument.Parse("21").RootElement,
+                ["hostname"] = JsonElement.Parse("\"ftp.example.com\""),
+                ["port"] = JsonElement.Parse("21"),
             },
             ["rcon"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["password"] = JsonDocument.Parse("\"secret\"").RootElement,
+                ["password"] = JsonElement.Parse("\"secret\""),
             }
         };
 
@@ -90,12 +90,12 @@ public class ConfigHashTests
         {
             ["rcon"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["password"] = JsonDocument.Parse("\"secret\"").RootElement,
+                ["password"] = JsonElement.Parse("\"secret\""),
             },
             ["ftp"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["port"] = JsonDocument.Parse("21").RootElement,
-                ["hostname"] = JsonDocument.Parse("\"ftp.example.com\"").RootElement,
+                ["port"] = JsonElement.Parse("21"),
+                ["hostname"] = JsonElement.Parse("\"ftp.example.com\""),
             }
         };
 
@@ -152,18 +152,18 @@ public class ConfigHashTests
         {
             ["ftp"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["hostname"] = JsonDocument.Parse("\"ftp.example.com\"").RootElement,
-                ["port"] = JsonDocument.Parse("21").RootElement,
-                ["username"] = JsonDocument.Parse("\"user\"").RootElement,
-                ["password"] = JsonDocument.Parse("\"pass\"").RootElement,
+                ["hostname"] = JsonElement.Parse("\"ftp.example.com\""),
+                ["port"] = JsonElement.Parse("21"),
+                ["username"] = JsonElement.Parse("\"user\""),
+                ["password"] = JsonElement.Parse("\"pass\""),
             },
             ["rcon"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["password"] = JsonDocument.Parse("\"secret\"").RootElement,
+                ["password"] = JsonElement.Parse("\"secret\""),
             },
             ["agent"] = new(StringComparer.OrdinalIgnoreCase)
             {
-                ["logFilePath"] = JsonDocument.Parse("\"/logs/games_mp.log\"").RootElement,
+                ["logFilePath"] = JsonElement.Parse("\"/logs/games_mp.log\""),
             }
         };
     }
