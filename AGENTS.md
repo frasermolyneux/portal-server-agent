@@ -2,7 +2,7 @@
 
 ## Purpose
 
-.NET 10 worker hosted as a Docker container in Azure Container Apps. It discovers
+.NET 11 worker hosted as a Docker container in Azure Container Apps. It discovers
 agent-enabled game servers, connects over FTP or SFTP, tails and parses logs, and
 publishes server events to Azure Service Bus.
 
@@ -44,7 +44,7 @@ publishes server events to Azure Service Bus.
 
 ## Change guidance
 
-- Target .NET 10 and use the SDK pinned in `global.json`.
+- Target .NET 11 and use the SDK pinned in `global.json`.
 - Keep settings parsing centralized in `IServerConfigProvider` implementations and
   retain compatibility handling unless the consuming contract is deliberately
   changed.
