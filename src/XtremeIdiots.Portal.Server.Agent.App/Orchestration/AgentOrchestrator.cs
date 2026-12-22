@@ -149,7 +149,7 @@ public class AgentOrchestrator : BackgroundService
 
         foreach (var (_, entry) in _agents)
         {
-            entry.Cts.Cancel();
+            await entry.Cts.CancelAsync().ConfigureAwait(false);
         }
 
         var allTasks = _agents.Values.Select(a => a.Task).ToArray();
@@ -210,7 +210,7 @@ public class AgentOrchestrator : BackgroundService
                     _logger.LogInformation(
                         "Config changed for {Title} ({ServerId}), restarting agent",
                         server.Title, server.ServerId);
-                    existing.Cts.Cancel();
+                    await existing.Cts.CancelAsync().ConfigureAwait(false);
                     if (_agents.TryRemove(server.ServerId, out _))
                     {
                         await _opsSessionCoordinator.CloseServerSessionAsync(server.ServerId, ct).ConfigureAwait(false);
