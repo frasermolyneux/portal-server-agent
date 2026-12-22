@@ -19,13 +19,14 @@ jobs:
       terraform: ${{ steps.changes.outputs.terraform }}
     steps:
       - id: changes
-        uses: frasermolyneux/actions/detect-changes@f335f9f14d0062304978193d016f4a43a2e797f4 # detect-changes/v3.0.0
+        uses: frasermolyneux/actions/detect-changes@8e7ca58b7821e01192ee4f23756c55e4ee057496 # detect-changes/v1.0.4
         with:
           filters: |
             src:src/**
             terraform:terraform/**
 
   build-and-test:
+    name: Branch build and test
     needs: detect-changes
     if: needs.detect-changes.outputs.src == 'true'
     permissions:
@@ -48,6 +49,7 @@ jobs:
     environment: Development
     concurrency:
       group: ${{ github.repository }}-dev
+      queue: max
     steps:
       - uses: frasermolyneux/actions/terraform-plan@977ddbedf7f5c6e2fae98ff1d6ec6a9c7669d778 # terraform-plan/v6.0.0
         with:

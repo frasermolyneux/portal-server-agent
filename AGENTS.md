@@ -1,5 +1,7 @@
 # portal-server-agent
 
+Follow the shared [delivery workflow](https://github.com/frasermolyneux/.github/blob/main/docs/delivery-workflow.md).
+
 ## Purpose
 
 .NET 11 worker hosted as a Docker container in Azure Container Apps. It discovers
@@ -66,5 +68,16 @@ terraform -chdir=terraform fmt -check -recursive
 terraform -chdir=terraform validate
 ```
 
+## PR verification and deployment
+
+Follow the [PR Verify event matrix](README.md#pr-verification-and-deployment).
+Keep `build-and-test` exclusive to real non-draft source validation in PR Verify.
+Route label additions through PR Controls, not the required check workflow.
+Adding `run-prd-plan` must verify that validation for the exact merge with
+`actions: read` only; never substitute a label build or a skipped check.
+Re-run all PR Controls jobs for a label-plan retry. Keep the same-attempt
+receipt check and live PR, label, head and merge checks before Terraform. Use
+`deploy-dev` only for an intended Dev deployment, not to exercise CI. Keep
+Terraform and deployment jobs outside source-build cancellation.
 
 CI-only main pushes are excluded by deployment push-path filters before workflow concurrency; they do not enqueue or displace cloud/backend deployments. Automatic deployment requires a change to the workload inputs already declared by the deployment filters; scheduled maintenance and explicit workflow dispatch retain their existing behavior. A deployment-workflow-only change requires explicit dispatch to exercise cloud operations.
