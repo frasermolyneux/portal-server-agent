@@ -469,6 +469,56 @@ public class AgentOrchestratorTests
         Assert.Equal(0, orchestrator.ActiveAgentCount);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AgentCancellation_AsynchronouslyWaitsForCallbacksBeforeCleanup(bool restart)
+    {
+        var server = CreateTestServerContext("Server");
+        _mockConfigProvider.SetupSequence(c => c.GetAgentEnabledServersAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([server])
+            .ReturnsAsync([server with { ConfigHash = "changed" }]);
+        SetupFactoryMocks();
+        using var orchestrator = CreateOrchestrator();
+        await orchestrator.RefreshAgentsAsync(CancellationToken.None);
+        var source = GetAgentCancellationSource(orchestrator, server.ServerId);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = source.Token.Register(() =>
+        {
+            entered.SetResult();
+            release.Task.GetAwaiter().GetResult();
+        });
+        var cancellation = Task.Run(async () =>
+        {
+            var operation = restart
+                ? orchestrator.RefreshAgentsAsync(CancellationToken.None)
+                : orchestrator.StopAsync(CancellationToken.None);
+            returned.SetResult();
+            await operation;
+        });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await returned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(cancellation.IsCompleted);
+            Assert.Same(source, GetAgentCancellationSource(orchestrator, server.ServerId));
+            _mockOpsSessionCoordinator.Verify(
+                c => c.CloseServerSessionAsync(server.ServerId, It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await cancellation.WaitAsync(TimeSpan.FromSeconds(5));
+            await orchestrator.StopAsync(CancellationToken.None);
+        }
+        Assert.Equal(0, orchestrator.ActiveAgentCount);
+        _mockTailerFactory.Verify(f => f.Create(It.IsAny<ServerContext>()), Times.Exactly(restart ? 2 : 1));
+        _mockOpsSessionCoordinator.Verify(
+            c => c.CloseServerSessionAsync(server.ServerId, It.IsAny<CancellationToken>()), Times.Exactly(restart ? 1 : 0));
+    }
+
     private static ServerContext CreateTestServerContext(string title) => CreateTestServerContext(title, Guid.NewGuid());
 
     private static ServerContext CreateTestServerContext(string title, Guid serverId) => new()
