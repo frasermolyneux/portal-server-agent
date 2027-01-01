@@ -84,6 +84,12 @@ failure, overdue delivery and import convergence. Publication acknowledgement is
 not database persistence. Individual server failures remain aggregate Degraded;
 operational per-server detail stays in Portal. Missing or stale inventory is Unknown.
 
+Application Insights Service Profiler is disabled by default to avoid continuous
+profiling overhead. To enable it when needed, set
+`ApplicationInsights:Profiler:Enabled` to `true` in the environment's Azure App
+Configuration and restart the application. This does not disable ordinary
+Application Insights telemetry or process-health snapshots.
+
 ## PR verification and deployment
 
 [PR Verify](.github/workflows/pr-verify.yml) runs on `opened`, `synchronize`,
