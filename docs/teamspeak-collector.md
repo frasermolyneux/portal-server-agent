@@ -173,7 +173,9 @@ On 2027-01-01 the owner set `ConnectionIdentityVerified=true` for Production
 evidence covers the one target configured then, virtual server 3:
 
 - Keys did not change in 837 comparisons between consecutive polls, and no voice
-  client lacked a last-connected timestamp.
+  client lacked a last-connected timestamp. This is the total for the whole watch
+  (21:23-21:38 UTC); portal-environments #121 quotes the interim count of 487
+  taken at 21:31 UTC.
 - One voice client that reconnected after about 11 seconds got a new key, with a
   new `clid` and last-connected timestamp.
 
