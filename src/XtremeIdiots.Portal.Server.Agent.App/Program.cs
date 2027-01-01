@@ -22,6 +22,7 @@ using XtremeIdiots.Portal.Server.Agent.App.Orchestration;
 using XtremeIdiots.Portal.Server.Agent.App.Parsing;
 using XtremeIdiots.Portal.Server.Agent.App.Playtime;
 using XtremeIdiots.Portal.Server.Agent.App.Publishing;
+using XtremeIdiots.Portal.Server.Agent.App.Voice;
 var builder = WebApplication.CreateBuilder(args);
 
 // Azure App Configuration
@@ -43,6 +44,7 @@ if (!string.IsNullOrWhiteSpace(appConfigEndpoint))
             .TrimKeyPrefix("XtremeIdiots.Portal.Server.Agent.App:")
             .Select("RepositoryApi:*", environmentLabel)
             .Select("ServersIntegrationApi:*", environmentLabel)
+            .Select("GeoLocationApi:*", environmentLabel)
             .Select("ApplicationInsights:*", environmentLabel)
             .ConfigureRefresh(refresh =>
             {
@@ -169,6 +171,7 @@ builder.Services.AddSingleton<IBanFileSource, BlobBanFileSource>();
 // Agent orchestrator (singleton + hosted service so health checks can access it)
 builder.Services.AddSingleton<AgentOrchestrator>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AgentOrchestrator>());
+VoiceCollector.Register(builder.Services, builder.Configuration);
 
 // Health checks
 builder.Services.AddHealthChecks()

@@ -103,7 +103,8 @@ public sealed class RepositoryServerConfigProvider : IServerConfigProvider
             }
             var servers = new List<ServerContext>();
 
-            foreach (var dto in inventory.Where(server => server.AgentEnabled))
+            foreach (var dto in inventory.Where(server => server.AgentEnabled &&
+                server.GameType != Repository.Abstractions.Constants.V1.GameType.TeamSpeak3))
             {
                 var (configs, commandSettings, serverBroadcasts) = await FetchConfigurationsAsync(dto.GameServerId, dto.Title, ct);
                 commandSnapshots.Add(dto.GameServerId, commandSettings);
@@ -290,7 +291,9 @@ public sealed class RepositoryServerConfigProvider : IServerConfigProvider
 
             _logger.LogInformation("Loaded {Count} agent-enabled servers from Repository API", servers.Count);
             Inventory = new(DateTimeOffset.UtcNow, inventory.Select(server =>
-                new ExpectedAgent(server.GameServerId, server.AgentEnabled, server.BanFileSyncEnabled)).ToArray());
+                new ExpectedAgent(server.GameServerId,
+                    server.AgentEnabled && server.GameType != Repository.Abstractions.Constants.V1.GameType.TeamSpeak3,
+                    server.BanFileSyncEnabled && server.GameType != Repository.Abstractions.Constants.V1.GameType.TeamSpeak3)).ToArray());
             if (globalConfigurations is not null)
             {
                 Volatile.Write(ref _commandSnapshots, new CommandSnapshotBatch(
