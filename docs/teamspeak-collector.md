@@ -38,9 +38,9 @@ only for the collector's own data-free validation messages.
 
 The connection key hashes UID, `clid` and `client_lastconnected`, never an IP.
 It is stable across collector restarts/lease handovers and changes on reconnect
-only if the server supplies a reliable last-connected timestamp. The latter has
-**not** been proven for production voice clients. Until verified,
-`ConnectionIdentityVerified` must remain false and observations remain Partial.
+only if the server supplies a reliable last-connected timestamp. Until verified,
+`ConnectionIdentityVerified` must remain false and observations remain Partial
+(see the [accepted Production exception](#accepted-production-exception)).
 Before setting it true, demonstrate stable keys over consecutive polls and a
 different key on reconnect (including recyclable `clid` and rapid reconnects)
 on every configured target. If the second-resolution timestamp cannot distinguish
@@ -165,3 +165,21 @@ Use staged acceptance:
 
 Keep `ConnectionIdentityVerified=false` until the connection-key behaviour above
 has been verified on every configured target.
+
+### Accepted Production exception
+
+On 2027-01-01 the owner set `ConnectionIdentityVerified=true` for Production
+(portal-environments #121) with part of the evidence above outstanding. The
+evidence covers the one target configured then, virtual server 3:
+
+- Keys did not change in 837 comparisons between consecutive polls, and no voice
+  client lacked a last-connected timestamp. This is the total for the whole watch
+  (21:23-21:38 UTC); portal-environments #121 quotes the interim count of 487
+  taken at 21:31 UTC.
+- One voice client that reconnected after about 11 seconds got a new key, with a
+  new `clid` and last-connected timestamp.
+
+A reconnect within the same second and a reconnect reusing the same `clid` were
+**not** tested. The owner accepted that risk. The acceptance does not extend to
+other targets. If a key collision is observed, set the option back to `false`,
+restart the agent and revise the identity source.
