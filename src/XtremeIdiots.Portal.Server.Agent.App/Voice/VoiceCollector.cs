@@ -276,6 +276,7 @@ internal sealed class VoiceCollector(
             .WithEntraIdAuthentication(audience)
             .WithCachePartition("portal-server-agent")
             .WithCaching(c => c.UseLibraryDefaults()));
+        services.AddApplicationInsightsTelemetryProcessor<GeoLocationDependencyTelemetryProcessor>();
         services.AddSingleton<IVoiceCountryLookup, VoiceCountryLookup>();
         services.AddSingleton<ITeamSpeakQueryFactory, TeamSpeakQueryFactory>();
         services.AddSingleton<VoiceObservationBuilder>();

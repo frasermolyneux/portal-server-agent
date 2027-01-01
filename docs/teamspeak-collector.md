@@ -59,6 +59,10 @@ query failure, not successful enrichment. Failed/unavailable MaxMind country
 results are rejected even when the overall API response is successful; a
 ProxyCheck-only failure does not block country data because it is unused.
 Repository and GeoLocation clients are resolved within explicit DI scopes.
+The enabled collector suppresses Application Insights dependency telemetry for
+its configured GeoLocation endpoint, on both successful and failed HTTP requests,
+so IP-bearing request paths/names/properties are not retained. Other API routes
+and the collector's sanitized failure logs remain observable.
 Querying plus enrichment has a total
 30-second deadline, with separate 10-second setup and 5-second publication budgets.
 Expiry publishes a fresh failure observation, never a restamped old roster.
