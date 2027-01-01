@@ -21,8 +21,9 @@ using XtremeIdiots.Portal.Settings.Contracts.V1.Contracts.Voice;
 
 namespace XtremeIdiots.Portal.Server.Agent.App.Tests.Voice;
 
-public class VoiceCollectorTests
+public class VoiceCollectorTests : IDisposable
 {
+    private readonly ServiceProvider _provider;
     private readonly Guid _serverId = Guid.NewGuid();
     private readonly Mock<IRepositoryApiClient> _repository = new();
     private readonly Mock<IVersionedGameServerConfigurationsApi> _versionedConfigurations = new();
@@ -35,6 +36,7 @@ public class VoiceCollectorTests
 
     public VoiceCollectorTests()
     {
+        _provider = new ServiceCollection().AddSingleton(_repository.Object).BuildServiceProvider();
         _repository.Setup(r => r.GameServerConfigurations).Returns(_versionedConfigurations.Object);
         _versionedConfigurations.Setup(r => r.V1).Returns(_configurations.Object);
         _repository.Setup(r => r.Voice).Returns(_versionedVoice.Object);
@@ -69,7 +71,13 @@ public class VoiceCollectorTests
                 new ApiResponse<CollectionModel<ConfigurationDto>>(new CollectionModel<ConfigurationDto>([configuration]))));
     }
 
-    private VoiceCollector Collector() => new(_repository.Object, _queries.Object,
+    public void Dispose()
+    {
+        _provider.Dispose();
+        GC.SuppressFinalize(this);
+    }
+
+    private VoiceCollector Collector() => new(_provider.GetRequiredService<IServiceScopeFactory>(), _queries.Object,
         new VoiceObservationBuilder(new Mock<IVoiceCountryLookup>().Object, new()),
         _lease.Object, new(), NullLogger<VoiceCollector>.Instance);
 
@@ -164,7 +172,7 @@ public class VoiceCollectorTests
         _voice.Setup(v => v.Observe(other, It.IsAny<VoiceObservationDto>(), It.IsAny<CancellationToken>()))
             .Callback(() => published.TrySetResult())
             .ReturnsAsync(new ApiResult<VoiceSnapshotDto>(HttpStatusCode.OK, new ApiResponse<VoiceSnapshotDto>(new VoiceSnapshotDto())));
-        using var collector = new VoiceCollector(_repository.Object, _queries.Object,
+        using var collector = new VoiceCollector(_provider.GetRequiredService<IServiceScopeFactory>(), _queries.Object,
             new VoiceObservationBuilder(new Mock<IVoiceCountryLookup>().Object, new()),
             _lease.Object, new VoiceCollectorOptions { Enabled = true }, NullLogger<VoiceCollector>.Instance);
         await collector.StartAsync(default);
@@ -223,8 +231,10 @@ public class VoiceCollectorTests
         _lease.Verify(l => l.ReleaseAsync(_serverId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    [Fact]
-    public async Task EnrichmentDeadline_PublishesFreshFailureInsteadOfExpiredRoster()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EnrichmentDeadline_PublishesFreshFailureInsteadOfExpiredRoster(bool returnAfterExpiry)
     {
         var clock = new AdvancingTimeProvider();
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>())).ReturnsAsync([]);
@@ -242,15 +252,25 @@ public class VoiceCollectorTests
             .Returns(async (string _, CancellationToken ct) =>
             {
                 started.TrySetResult();
-                await Task.Delay(Timeout.Infinite, ct);
+                if (returnAfterExpiry)
+                {
+                    clock.Advance(TimeSpan.FromSeconds(31));
+                }
+                else
+                {
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
                 return (null, null);
             });
-        var collector = new VoiceCollector(_repository.Object, _queries.Object,
+        var collector = new VoiceCollector(_provider.GetRequiredService<IServiceScopeFactory>(), _queries.Object,
             new VoiceObservationBuilder(countries.Object, new()), _lease.Object, new(),
             NullLogger<VoiceCollector>.Instance, clock);
         var collection = collector.CollectServerAsync(_serverId, default);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        clock.Advance(TimeSpan.FromSeconds(31));
+        if (!returnAfterExpiry)
+        {
+            clock.Advance(TimeSpan.FromSeconds(31));
+        }
         await collection.WaitAsync(TimeSpan.FromSeconds(2));
         _voice.Verify(v => v.Observe(_serverId, It.Is<VoiceObservationDto>(o =>
             o.Status == VoiceObservationStatus.QueryFailed && o.Members.Count == 0 &&

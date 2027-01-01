@@ -55,7 +55,11 @@ IPs are sent only to the same managed-identity/API Management GeoLocation
 cache is reused, plus library-default client caching. Only country code/name
 are included in observations; IPs, credentials and raw responses are not logged
 by the collector or persisted in its lease. A failed country lookup is an explicit
-query failure, not successful enrichment. Querying plus enrichment has a total
+query failure, not successful enrichment. Failed/unavailable MaxMind country
+results are rejected even when the overall API response is successful; a
+ProxyCheck-only failure does not block country data because it is unused.
+Repository and GeoLocation clients are resolved within explicit DI scopes.
+Querying plus enrichment has a total
 30-second deadline, with separate 10-second setup and 5-second publication budgets.
 Expiry publishes a fresh failure observation, never a restamped old roster.
 These bounds and the maximum 60-second per-server interval preserve headroom

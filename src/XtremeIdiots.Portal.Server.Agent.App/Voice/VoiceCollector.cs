@@ -14,7 +14,7 @@ using XtremeIdiots.Portal.Settings.Contracts.V1.Contracts.Voice;
 namespace XtremeIdiots.Portal.Server.Agent.App.Voice;
 
 internal sealed class VoiceCollector(
-    IRepositoryApiClient repository,
+    IServiceScopeFactory scopes,
     ITeamSpeakQueryFactory queries,
     VoiceObservationBuilder observations,
     IServerLock serverLock,
@@ -79,6 +79,8 @@ internal sealed class VoiceCollector(
 
     internal async Task PollAsync(CancellationToken ct, CancellationToken lifetime)
     {
+        await using var scope = scopes.CreateAsyncScope();
+        var repository = scope.ServiceProvider.GetRequiredService<IRepositoryApiClient>();
         var servers = new List<Guid>();
         var seen = new HashSet<Guid>();
         while (true)
@@ -146,6 +148,8 @@ internal sealed class VoiceCollector(
 
     internal async Task CollectServerAsync(Guid serverId, CancellationToken ct)
     {
+        await using var scope = scopes.CreateAsyncScope();
+        var repository = scope.ServiceProvider.GetRequiredService<IRepositoryApiClient>();
         using var setupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10), _time);
         using var setup = CancellationTokenSource.CreateLinkedTokenSource(ct, setupTimeout.Token);
         var configuration = await repository.GameServerConfigurations.V1.GetConfigurations(serverId, setup.Token);
@@ -184,6 +188,7 @@ internal sealed class VoiceCollector(
                 using var collection = CancellationTokenSource.CreateLinkedTokenSource(owned.Token, collectionTimeout.Token);
                 using var query = await queries.ConnectAsync(settings, collection.Token);
                 observation = await observations.CollectAsync(query, collection.Token);
+                collection.Token.ThrowIfCancellationRequested();
             }
             catch (Exception ex) when (!owned.IsCancellationRequested)
             {
@@ -275,7 +280,7 @@ internal sealed class VoiceCollector(
         services.AddSingleton<ITeamSpeakQueryFactory, TeamSpeakQueryFactory>();
         services.AddSingleton<VoiceObservationBuilder>();
         services.AddHostedService(sp => new VoiceCollector(
-            sp.GetRequiredService<IRepositoryApiClient>(),
+            sp.GetRequiredService<IServiceScopeFactory>(),
             sp.GetRequiredService<ITeamSpeakQueryFactory>(),
             sp.GetRequiredService<VoiceObservationBuilder>(),
             new BlobServerLock(sp.GetRequiredService<BlobServiceClient>(), sp.GetRequiredService<ILogger<BlobServerLock>>(), "voice/"),
