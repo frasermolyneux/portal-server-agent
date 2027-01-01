@@ -13,11 +13,18 @@ public class BlobServerLock : IServerLock
     private readonly BlobContainerClient _container;
     private readonly ILogger<BlobServerLock> _logger;
     private readonly ConcurrentDictionary<Guid, string> _leaseIds = new();
+    private readonly string _blobPrefix;
 
     public BlobServerLock(BlobServiceClient blobServiceClient, ILogger<BlobServerLock> logger)
+        : this(blobServiceClient, logger, string.Empty)
+    {
+    }
+
+    public BlobServerLock(BlobServiceClient blobServiceClient, ILogger<BlobServerLock> logger, string blobPrefix)
     {
         _container = blobServiceClient.GetBlobContainerClient("server-locks");
         _logger = logger;
+        _blobPrefix = blobPrefix;
     }
 
     internal virtual BlobLeaseClient GetLeaseClient(BlobClient blobClient, string? leaseId = null)
@@ -27,7 +34,7 @@ public class BlobServerLock : IServerLock
     {
         try
         {
-            var blobClient = _container.GetBlobClient($"{serverId}.lock");
+            var blobClient = _container.GetBlobClient($"{_blobPrefix}{serverId}.lock");
 
             // Ensure the blob exists (upload empty content if not)
             if (!await blobClient.ExistsAsync(ct))
@@ -63,7 +70,7 @@ public class BlobServerLock : IServerLock
 
         try
         {
-            var blobClient = _container.GetBlobClient($"{serverId}.lock");
+            var blobClient = _container.GetBlobClient($"{_blobPrefix}{serverId}.lock");
             var leaseClient = GetLeaseClient(blobClient, leaseId);
             await leaseClient.RenewAsync(cancellationToken: ct);
             return true;
@@ -93,7 +100,7 @@ public class BlobServerLock : IServerLock
 
         try
         {
-            var blobClient = _container.GetBlobClient($"{serverId}.lock");
+            var blobClient = _container.GetBlobClient($"{_blobPrefix}{serverId}.lock");
             var leaseClient = GetLeaseClient(blobClient, leaseId);
             await leaseClient.ReleaseAsync(cancellationToken: ct);
             _logger.LogInformation("Released lock for server {ServerId}", serverId);

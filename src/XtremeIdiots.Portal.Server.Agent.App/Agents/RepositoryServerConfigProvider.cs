@@ -103,7 +103,8 @@ public sealed class RepositoryServerConfigProvider : IServerConfigProvider
             }
             var servers = new List<ServerContext>();
 
-            foreach (var dto in inventory.Where(server => server.AgentEnabled))
+            foreach (var dto in inventory.Where(server => server.AgentEnabled &&
+                server.GameType != Repository.Abstractions.Constants.V1.GameType.TeamSpeak3))
             {
                 var (configs, commandSettings, serverBroadcasts) = await FetchConfigurationsAsync(dto.GameServerId, dto.Title, ct);
                 commandSnapshots.Add(dto.GameServerId, commandSettings);
