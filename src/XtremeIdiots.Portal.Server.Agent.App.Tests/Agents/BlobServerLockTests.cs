@@ -38,8 +38,9 @@ public class BlobServerLockTests
     {
         private readonly BlobLeaseClient _leaseClient;
 
-        public TestableBlobServerLock(BlobServiceClient blobServiceClient, ILogger<BlobServerLock> logger, BlobLeaseClient leaseClient)
-            : base(blobServiceClient, logger)
+        public TestableBlobServerLock(BlobServiceClient blobServiceClient, ILogger<BlobServerLock> logger, BlobLeaseClient leaseClient,
+            string blobPrefix = "")
+            : base(blobServiceClient, logger, blobPrefix)
         {
             _leaseClient = leaseClient;
         }
@@ -50,6 +51,22 @@ public class BlobServerLockTests
 
     private BlobServerLock CreateLock() =>
         new TestableBlobServerLock(_mockBlobServiceClient.Object, _logger, _mockLeaseClient.Object);
+
+    [Fact]
+    public async Task VoiceLease_UsesSeparateBlobForSameServer()
+    {
+        _mockBlobClient.Setup(b => b.ExistsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response.FromValue(true, new Mock<Response>().Object));
+        _mockLeaseClient.Setup(l => l.AcquireAsync(It.IsAny<TimeSpan>(), null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response.FromValue(BlobsModelFactory.BlobLease(new ETag("etag"), DateTimeOffset.UtcNow, "voice-lease"),
+                new Mock<Response>().Object));
+        var lease = new TestableBlobServerLock(_mockBlobServiceClient.Object, _logger, _mockLeaseClient.Object, "voice/");
+        Assert.True(await lease.TryAcquireAsync(_serverId));
+        await lease.RenewAsync(_serverId);
+        await lease.ReleaseAsync(_serverId);
+        _mockContainerClient.Verify(c => c.GetBlobClient($"voice/{_serverId}.lock"), Times.Exactly(3));
+        _mockContainerClient.Verify(c => c.GetBlobClient($"{_serverId}.lock"), Times.Never);
+    }
 
     [Fact]
     public async Task TryAcquireAsync_WhenLeaseAvailable_ReturnsTrue()

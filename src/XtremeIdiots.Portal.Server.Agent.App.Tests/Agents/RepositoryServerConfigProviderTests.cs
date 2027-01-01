@@ -59,6 +59,20 @@ public class RepositoryServerConfigProviderTests
         new(_mockClient.Object, _logger);
 
     [Fact]
+    public async Task TeamSpeak_IsNeverStartedAsGameAgentEvenWhenAgentEnabled()
+    {
+        var serverId = Guid.NewGuid();
+        SetupApiSuccess([CreateGameServerDto(serverId, "Voice", RepositoryGameType.TeamSpeak3)]);
+        var provider = CreateProvider();
+        var servers = await provider.GetAgentEnabledServersAsync(default);
+        Assert.Empty(servers);
+        _mockConfigApi.Verify(api => api.GetConfigurations(serverId, It.IsAny<CancellationToken>()), Times.Never);
+        var intent = Assert.Single(provider.Inventory!.Servers);
+        Assert.False(intent.AgentEnabled);
+        Assert.False(intent.BanFileSyncEnabled);
+    }
+
+    [Fact]
     public async Task Refresh_ReusesGlobalAndServerCommandSettingsOnlyUntilNextRefresh()
     {
         var serverId = Guid.NewGuid();
