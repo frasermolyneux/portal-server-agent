@@ -22,14 +22,27 @@ internal sealed class GeoLocationDependencyTelemetryProcessor(ITelemetryProcesso
     {
         if (Uri.TryCreate(dependency.Data, UriKind.Absolute, out var request))
         {
-            var prefix = _endpoint.AbsolutePath.TrimEnd('/');
-            return string.Equals(request.Host, _endpoint.Host, StringComparison.OrdinalIgnoreCase) &&
-                (request.AbsolutePath.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
-                 request.AbsolutePath.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase));
+            return IsConfiguredRoute(request);
         }
-        // A missing/unparseable URL must not leave an IP-bearing dependency name retained.
+        // HTTP dependency names retain the route when the full URL is unavailable.
         var target = dependency.Target?.Split('|')[0].Trim();
-        return Uri.TryCreate("https://" + target, UriKind.Absolute, out var targetUri) &&
-            string.Equals(targetUri.Host, _endpoint.Host, StringComparison.OrdinalIgnoreCase);
+        if (!Uri.TryCreate("https://" + target, UriKind.Absolute, out var targetUri) ||
+            !string.Equals(targetUri.Host, _endpoint.Host, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        var name = dependency.Name ?? string.Empty;
+        var separator = name.IndexOf(' ');
+        var path = separator < 0 ? name : name[(separator + 1)..];
+        return !path.StartsWith('/') || !Uri.TryCreate(targetUri, path, out var namedRequest) ||
+            IsConfiguredRoute(namedRequest);
+    }
+
+    private bool IsConfiguredRoute(Uri request)
+    {
+        var prefix = _endpoint.AbsolutePath.TrimEnd('/');
+        return string.Equals(request.Host, _endpoint.Host, StringComparison.OrdinalIgnoreCase) &&
+            (request.AbsolutePath.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
+             request.AbsolutePath.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase));
     }
 }

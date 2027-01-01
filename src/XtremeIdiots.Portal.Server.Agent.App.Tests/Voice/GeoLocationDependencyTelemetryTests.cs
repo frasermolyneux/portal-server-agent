@@ -45,7 +45,35 @@ public class GeoLocationDependencyTelemetryTests
         Processor(sink.Object).Process(new DependencyTelemetry
         {
             Target = "api.example.invalid:443 | application-id",
-            Name = "GET /intelligence/192.0.2.1"
+            Name = "GET /geolocation/intelligence/192.0.2.1"
+        });
+        sink.Verify(s => s.Process(It.IsAny<Microsoft.ApplicationInsights.Channel.ITelemetry>()), Times.Never);
+    }
+
+    [Fact]
+    public void MissingUrl_OtherRoutesOnSharedHostArePreserved()
+    {
+        var sink = new Mock<ITelemetryProcessor>();
+        var repository = new DependencyTelemetry
+        {
+            Target = "api.example.invalid:443 | application-id",
+            Name = "GET /repository/v1/voice-servers"
+        };
+        Processor(sink.Object).Process(repository);
+        sink.Verify(s => s.Process(repository), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not a URL")]
+    public void UnidentifiableRoute_OnSharedHostIsSuppressed(string data)
+    {
+        var sink = new Mock<ITelemetryProcessor>();
+        Processor(sink.Object).Process(new DependencyTelemetry
+        {
+            Data = data,
+            Target = "api.example.invalid:443 | application-id",
+            Name = "GET"
         });
         sink.Verify(s => s.Process(It.IsAny<Microsoft.ApplicationInsights.Channel.ITelemetry>()), Times.Never);
     }
