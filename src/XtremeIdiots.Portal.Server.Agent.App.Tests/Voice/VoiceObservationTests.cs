@@ -167,6 +167,25 @@ public class VoiceObservationTests
         Assert.Equal(oldest.Members[0].ConnectionKey, Assert.Single(observation.Members).ConnectionKey);
     }
 
+    [Theory]
+    [InlineData("0")]
+    [InlineData("")]
+    public async Task SameIdentityWithUnknownConnectionTime_PublishesTheTimedConnectionAsPartial(string connected)
+    {
+        var untimed = Client();
+        untimed["clid"] = "1";
+        untimed["client_lastconnected"] = connected;
+        var query = Query(Client());
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([untimed, Client()]);
+
+        var observation = await Builder().CollectAsync(query.Object, default);
+
+        Assert.Equal(VoiceObservationStatus.Partial, observation.Status);
+        var timed = await Builder().CollectAsync(Query(Client()).Object, default);
+        Assert.Equal(timed.Members[0].ConnectionKey, Assert.Single(observation.Members).ConnectionKey);
+    }
+
     [Fact]
     public void HostKeyMismatch_IsRejected()
     {

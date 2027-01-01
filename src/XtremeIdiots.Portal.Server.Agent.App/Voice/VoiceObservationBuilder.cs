@@ -42,7 +42,8 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
         // Keeping the oldest connection avoids session churn between polls.
         var primaryClientIds = clients.Where(row => Number(row, "client_type") == 0)
             .GroupBy(row => Required(row, "client_unique_identifier"), StringComparer.Ordinal)
-            .Select(group => Number(group.OrderBy(row => OptionalNumber(row, "client_lastconnected") ?? long.MaxValue)
+            .Select(group => Number(group.OrderBy(row =>
+                    OptionalNumber(row, "client_lastconnected") is long time && time > 0 ? time : long.MaxValue)
                 .ThenBy(row => Number(row, "clid")).First(), "clid"))
             .ToHashSet();
         var clientIds = new HashSet<long>();
@@ -68,12 +69,13 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
                 throw new InvalidDataException("TeamSpeak client is in an unknown channel.");
             }
 
+            // Any connection without a timestamp leaves the oldest one unknown, even if it is not published.
+            complete &= connected is > 0;
             if (!primaryClientIds.Contains(id))
             {
                 continue;
             }
 
-            complete &= connected is > 0;
             var ip = row.GetValueOrDefault("connection_client_ip");
             var validIp = IPAddress.TryParse(ip, out _);
             complete &= validIp;
