@@ -152,8 +152,11 @@ internal static class TeamSpeakProtocol
         var row = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var token in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
         {
+            // ServerQuery sends an empty value as a bare key, without '='.
             var separator = token.IndexOf('=');
-            if (separator <= 0 || !row.TryAdd(token[..separator], Unescape(token[(separator + 1)..])))
+            var key = separator < 0 ? token : token[..separator];
+            var value = separator < 0 ? string.Empty : Unescape(token[(separator + 1)..]);
+            if (key.Length == 0 || !row.TryAdd(key, value))
             {
                 throw new InvalidDataException("Invalid or duplicate TeamSpeak field.");
             }
