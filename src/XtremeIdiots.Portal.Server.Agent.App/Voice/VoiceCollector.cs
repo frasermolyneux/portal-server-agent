@@ -182,17 +182,20 @@ internal sealed class VoiceCollector(
         try
         {
             VoiceObservationDto observation;
+            var step = "Connect";
             try
             {
                 using var collectionTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), _time);
                 using var collection = CancellationTokenSource.CreateLinkedTokenSource(owned.Token, collectionTimeout.Token);
                 using var query = await queries.ConnectAsync(settings, collection.Token);
-                observation = await observations.CollectAsync(query, collection.Token);
+                observation = await observations.CollectAsync(query, collection.Token, current => step = current);
                 collection.Token.ThrowIfCancellationRequested();
             }
             catch (Exception ex) when (!owned.IsCancellationRequested)
             {
-                logger.LogWarning("TeamSpeak observation failed for {ServerId} ({FailureType}).", serverId, ex.GetType().Name);
+                // Only InvalidDataException messages are ours and data-free; other messages may echo server values.
+                logger.LogWarning("TeamSpeak observation failed for {ServerId} at {Step} ({FailureType}: {Reason}).",
+                    serverId, step, ex.GetType().Name, ex is InvalidDataException ? ex.Message : "not logged");
                 observation = new VoiceObservationDto
                 {
                     ObservedUtc = _time.GetUtcNow().UtcDateTime,

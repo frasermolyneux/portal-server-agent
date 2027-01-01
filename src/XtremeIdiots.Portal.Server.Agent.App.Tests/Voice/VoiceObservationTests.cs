@@ -122,7 +122,49 @@ public class VoiceObservationTests
         Assert.DoesNotContain("private", error.Message);
         Assert.Throws<InvalidDataException>(() => TeamSpeakProtocol.Parse(["name=x"]));
         Assert.Throws<InvalidDataException>(() => Row("cid=1 cid=2"));
+        Assert.Throws<InvalidDataException>(() => Row("=value"));
         Assert.Throws<InvalidDataException>(() => Row("name=truncated\\"));
+    }
+
+    [Fact]
+    public async Task RealResponseShape_WithBareEmptyValuesAndBlankLines_IsComplete()
+    {
+        static IReadOnlyList<Dictionary<string, string>> Response(string data) =>
+            TeamSpeakProtocol.Parse(["", data, "", "error id=0 msg=ok"]);
+        var query = new Mock<ITeamSpeakQuery>();
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TeamSpeakProtocol.Parse(["TS3", "", "Welcome to the TeamSpeak 3 ServerQuery interface.", "", "error id=0 msg=ok"]));
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response("virtualserver_name=Example\\sServer virtualserver_hostmessage virtualserver_machine_id " +
+                "virtualserver_clientsonline=2 virtualserver_channelsonline=2"));
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Channels, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response("cid=1 pid=0 channel_order=0 channel_name=Lobby channel_topic channel_flag_default=1" +
+                "|cid=2 pid=0 channel_order=1 channel_name=[spacer0]--- channel_topic channel_flag_default=0"));
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Response("clid=2 cid=1 client_type=0 client_unique_identifier=unique client_lastconnected=100 " +
+                "client_nickname=Test client_servergroups=6 connection_client_ip=192.0.2.1|clid=3 cid=1 client_type=1 connection_client_ip"));
+
+        var observation = await Builder().CollectAsync(query.Object, default);
+
+        Assert.Equal(VoiceObservationStatus.Complete, observation.Status);
+        Assert.Equal(2, observation.Channels.Count);
+        Assert.Single(observation.Members);
+    }
+
+    [Fact]
+    public async Task SameIdentityConnectedTwice_PublishesOnlyTheOldestConnection()
+    {
+        var newer = Client(200);
+        newer["clid"] = "1";
+        var query = Query(Client());
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([newer, Client()]);
+
+        var observation = await Builder().CollectAsync(query.Object, default);
+
+        Assert.Equal(VoiceObservationStatus.Complete, observation.Status);
+        var oldest = await Builder().CollectAsync(Query(Client()).Object, default);
+        Assert.Equal(oldest.Members[0].ConnectionKey, Assert.Single(observation.Members).ConnectionKey);
     }
 
     [Fact]

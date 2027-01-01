@@ -14,23 +14,37 @@ internal interface IVoiceCountryLookup
 
 internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, VoiceCollectorOptions options)
 {
-    public async Task<VoiceObservationDto> CollectAsync(ITeamSpeakQuery query, CancellationToken ct)
+    public async Task<VoiceObservationDto> CollectAsync(ITeamSpeakQuery query, CancellationToken ct, Action<string>? onStep = null)
     {
-        await query.ExecuteAsync(VoiceQueryCommand.SelectServer, ct);
-        var before = await query.ExecuteAsync(VoiceQueryCommand.ServerInfo, ct);
-        var channels = await query.ExecuteAsync(VoiceQueryCommand.Channels, ct);
-        var clients = await query.ExecuteAsync(VoiceQueryCommand.Clients, ct);
-        var confirmedClients = await query.ExecuteAsync(VoiceQueryCommand.Clients, ct);
-        var after = await query.ExecuteAsync(VoiceQueryCommand.ServerInfo, ct);
+        Task<IReadOnlyList<Dictionary<string, string>>> ExecuteAsync(VoiceQueryCommand command)
+        {
+            onStep?.Invoke(command.ToString());
+            return query.ExecuteAsync(command, ct);
+        }
+
+        await ExecuteAsync(VoiceQueryCommand.SelectServer);
+        var before = await ExecuteAsync(VoiceQueryCommand.ServerInfo);
+        var channels = await ExecuteAsync(VoiceQueryCommand.Channels);
+        var clients = await ExecuteAsync(VoiceQueryCommand.Clients);
+        var confirmedClients = await ExecuteAsync(VoiceQueryCommand.Clients);
+        var after = await ExecuteAsync(VoiceQueryCommand.ServerInfo);
         var observedUtc = DateTime.UtcNow;
         var complete = options.ConnectionIdentityVerified &&
             Reconciles(before, channels.Count, clients.Count) && Reconciles(after, channels.Count, confirmedClients.Count) &&
             SameClients(clients, confirmedClients);
 
+        onStep?.Invoke("BuildChannels");
         var channelDtos = BuildChannels(channels);
         var channelIds = channelDtos.Select(c => c.ChannelId).ToHashSet();
+        onStep?.Invoke("BuildMembers");
         var members = new List<VoiceObservedMemberDto>();
-        var identities = new HashSet<string>(StringComparer.Ordinal);
+        // One identity may hold several connections, but Repository accepts one member per identity.
+        // Keeping the oldest connection avoids session churn between polls.
+        var primaryClientIds = clients.Where(row => Number(row, "client_type") == 0)
+            .GroupBy(row => Required(row, "client_unique_identifier"), StringComparer.Ordinal)
+            .Select(group => Number(group.OrderBy(row => OptionalNumber(row, "client_lastconnected") ?? long.MaxValue)
+                .ThenBy(row => Number(row, "clid")).First(), "clid"))
+            .ToHashSet();
         var clientIds = new HashSet<long>();
         foreach (var row in clients)
         {
@@ -49,9 +63,14 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
             var uid = Required(row, "client_unique_identifier");
             var channel = Number(row, "cid");
             var connected = OptionalNumber(row, "client_lastconnected");
-            if (!identities.Add(uid) || !channelIds.Contains(channel))
+            if (!channelIds.Contains(channel))
             {
-                throw new InvalidDataException("Duplicate voice identity or unknown channel.");
+                throw new InvalidDataException("TeamSpeak client is in an unknown channel.");
+            }
+
+            if (!primaryClientIds.Contains(id))
+            {
+                continue;
             }
 
             complete &= connected is > 0;
@@ -182,5 +201,5 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
     private static long ParseNumber(string text) => long.Parse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
     private static string Required(Dictionary<string, string> row, string field) =>
         row.TryGetValue(field, out var text) && !string.IsNullOrEmpty(text) ? text :
-            throw new InvalidDataException("Required TeamSpeak field is missing.");
+            throw new InvalidDataException($"Required TeamSpeak field '{field}' is missing.");
 }
