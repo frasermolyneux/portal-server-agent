@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 using Moq;
@@ -196,6 +197,23 @@ public class VoiceCollectorTests : IDisposable
             o.Status == VoiceObservationStatus.Partial && o.Channels.Count == 1), It.IsAny<CancellationToken>()), Times.Once);
         _lease.Verify(l => l.RenewAsync(_serverId, It.IsAny<CancellationToken>()), Times.Once);
         _query.Verify(q => q.Dispose(), Times.Once);
+    }
+
+    [Fact]
+    public async Task InvalidData_LogsTheFailingStepAndReason()
+    {
+        _query.Setup(q => q.ExecuteAsync(It.IsAny<VoiceQueryCommand>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidDataException("Invalid or duplicate TeamSpeak field."));
+        var logger = new Mock<ILogger<VoiceCollector>>();
+        var collector = new VoiceCollector(_provider.GetRequiredService<IServiceScopeFactory>(), _queries.Object,
+            new VoiceObservationBuilder(new Mock<IVoiceCountryLookup>().Object, new()), _lease.Object, new(), logger.Object);
+
+        await collector.CollectServerAsync(_serverId, default);
+
+        var warning = Assert.Single(logger.Invocations, i => i.Arguments[0] is LogLevel.Warning);
+        Assert.Contains("at ServerInfo (InvalidDataException: Invalid or duplicate TeamSpeak field.)", warning.Arguments[2]?.ToString());
     }
 
     [Fact]

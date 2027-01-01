@@ -29,9 +29,12 @@ should be a separate operation/credential boundary, not a change to this read-on
 collector or a global prohibition on TeamSpeak administration.
 
 Channel order is resolved as a sibling predecessor chain, not an ID sort.
-Invalid/cyclic hierarchies, duplicate identities, command failures and missing
-required fields are failures, not empty complete snapshots. Query clients count
-towards visibility reconciliation but are not published as voice members.
+Invalid/cyclic hierarchies, command failures and missing required fields are
+failures, not empty complete snapshots. ServerQuery sends empty values as bare
+keys. When one identity holds several connections, only the oldest is published.
+Query clients count towards visibility reconciliation but are not published as
+voice members. A failure log names the failing step; exception text is included
+only for the collector's own data-free validation messages.
 
 The connection key hashes UID, `clid` and `client_lastconnected`, never an IP.
 It is stable across collector restarts/lease handovers and changes on reconnect
