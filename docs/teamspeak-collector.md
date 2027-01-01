@@ -77,7 +77,7 @@ per-server `teamspeak-query` settings route, which resolves it on configuration
 reads. Do not copy the password into App Configuration, worker environment
 variables, another vault, or source control. The schemaVersion 1 settings document
 needs `hostname`, `port` (10022), `virtualServerId`, dedicated `username`,
-`password`, `hostKeyFingerprint`, `publicHostname` and `voicePort` (9987).
+`password`, `hostKeyFingerprint`, `publicHostname` and `voicePort` (9182).
 Account creation and the server record are later owner-controlled rollout steps.
 
 The dedicated account needs these effective permissions on its selected virtual
@@ -105,7 +105,7 @@ In portal-environments' existing environment-labelled App Configuration data:
 
 | Key | Initial value/action |
 | --- | --- |
-| `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:Enabled` | `false` until activation acceptance |
+| `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:Enabled` | `false` until the monitored activation window |
 | `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:ConnectionIdentityVerified` | `false` until identity evidence on all targets |
 | `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:PollIntervalSeconds` | `60` (30-60 supported, independent per-server start-to-start cadence) |
 | `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:CommandIntervalMilliseconds` | `1000` (500-3000 supported within the collection budget) |
@@ -140,12 +140,25 @@ consumer has upgraded its enum and query/RCON handling. This agent now understan
 The observation endpoint rejects records not stored as TeamSpeak3, so a fake
 game type is not a rollout workaround.
 
-Before enabling, the owner must verify dedicated-account authentication from
-the Azure runtime, independent visibility/count reconciliation, voice-client IPs,
-connection-key behaviour, and sustained polling without flood rejections. A prior
-short owner probe at 500 ms pacing with no voice clients proved none of these.
-Keep 1000 ms/60 s defaults initially; do not treat them as measured safe rates.
-Record the deployed revision, readiness and successful observation counts/status
-in an explicit activation window. Existing game-process health is not proof of
-voice collection. Disable collection and restart to stop querying if acceptance
-fails; do not mark the feature production-verified merely because the image ships.
+Use staged acceptance:
+
+1. Before enabling, the owner verifies authentication and the required read
+   capabilities with the dedicated account, including visibility, counts and
+   voice-client IPs. A prior short owner probe at 500 ms pacing with no voice
+   clients proved none of these.
+2. Enable Production with `ConnectionIdentityVerified=false` for a monitored
+   acceptance window. Observations remain Partial and do not close sessions.
+   Verify authentication from the Azure runtime, outbound TCP 10022, count
+   reconciliation, voice-client IP visibility and country lookup, and sustained
+   polling without flood rejections. Keep the 1000 ms/60 s defaults initially;
+   do not treat them as measured safe rates. Record the deployed revision,
+   readiness and successful observation counts/status for the explicit window.
+   Existing game-process health is not proof of voice collection.
+3. If any acceptance check fails, disable collection and redeploy through the
+   normal workflow, then verify that a new agent process picked up the disabled
+   option and stopped querying. A dispatch with the same image reference does
+   not guarantee a new revision or restart. Do not mark the feature
+   production-verified merely because the image ships.
+
+Keep `ConnectionIdentityVerified=false` until the connection-key behaviour above
+has been verified on every configured target.
