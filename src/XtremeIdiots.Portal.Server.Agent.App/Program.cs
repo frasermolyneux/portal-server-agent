@@ -80,7 +80,7 @@ builder.Services.AddObservability(options =>
 });
 builder.Services.AddSingleton<ProcessHealthTelemetry>();
 builder.Services.AddSingleton<AgentProcessHealth>();
-builder.Services.AddServiceProfiler();
+builder.Services.AddConfiguredServiceProfiler(builder.Configuration);
 
 // Repository API client
 builder.Services.AddRepositoryApiClient(options => options
