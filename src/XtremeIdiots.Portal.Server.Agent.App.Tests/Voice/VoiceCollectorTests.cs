@@ -12,6 +12,8 @@ using MX.Api.Abstractions;
 using XtremeIdiots.Portal.Repository.Abstractions.Interfaces.V1;
 using XtremeIdiots.Portal.Repository.Abstractions.Models.V1.Configurations;
 using XtremeIdiots.Portal.Repository.Abstractions.Models.V1.Voice;
+using XtremeIdiots.Portal.Repository.Abstractions.Models.V1.GameServers;
+using XtremeIdiots.Portal.Repository.Abstractions.Constants.V1;
 using XtremeIdiots.Portal.Repository.Api.Client.V1;
 using XtremeIdiots.Portal.Server.Agent.App.Agents;
 using XtremeIdiots.Portal.Server.Agent.App.Voice;
@@ -48,11 +50,11 @@ public class VoiceCollectorTests
             .ReturnsAsync(new ApiResult<VoiceSnapshotDto>(HttpStatusCode.OK, new ApiResponse<VoiceSnapshotDto>(new VoiceSnapshotDto())));
     }
 
-    private void Configure(string username)
+    private void Configure(string username, string namespaceName = "teamspeak-query", Guid? serverId = null)
     {
         var settings = new TeamSpeakQuerySettingsDocument
         {
-            Hostname = "example.invalid",
+            Hostname = $"{serverId ?? _serverId}.invalid",
             PublicHostname = "example.invalid",
             VirtualServerId = 3,
             Username = username,
@@ -60,9 +62,9 @@ public class VoiceCollectorTests
             HostKeyFingerprint = "SHA256:" + Convert.ToBase64String(new byte[32]).TrimEnd('=')
         };
         var configuration = new ConfigurationDto();
-        typeof(ConfigurationDto).GetProperty(nameof(ConfigurationDto.Namespace))!.SetValue(configuration, "teamspeak-query");
+        typeof(ConfigurationDto).GetProperty(nameof(ConfigurationDto.Namespace))!.SetValue(configuration, namespaceName);
         typeof(ConfigurationDto).GetProperty(nameof(ConfigurationDto.Configuration))!.SetValue(configuration, JsonSerializer.Serialize(settings));
-        _configurations.Setup(c => c.GetConfigurations(_serverId, It.IsAny<CancellationToken>()))
+        _configurations.Setup(c => c.GetConfigurations(serverId ?? _serverId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ApiResult<CollectionModel<ConfigurationDto>>(HttpStatusCode.OK,
                 new ApiResponse<CollectionModel<ConfigurationDto>>(new CollectionModel<ConfigurationDto>([configuration]))));
     }
@@ -116,6 +118,62 @@ public class VoiceCollectorTests
     }
 
     [Fact]
+    public async Task NamespaceCasing_AcceptsRepositoryPreservedCase()
+    {
+        Configure("collector", "TeamSpeak-Query");
+        await Collector().CollectServerAsync(_serverId, default);
+        _queries.Verify(q => q.ConnectAsync(It.IsAny<TeamSpeakQuerySettingsDocument>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(120)]
+    [InlineData(300)]
+    public void PollIntervalThatSplitsSessions_IsRejected(int seconds)
+    {
+        Assert.Throws<InvalidOperationException>(() => new VoiceCollectorOptions { PollIntervalSeconds = seconds }.Validate());
+    }
+
+    [Fact]
+    public async Task SlowServer_DoesNotDelayAnotherServersObservation()
+    {
+        var other = Guid.NewGuid();
+        Configure("collector", serverId: other);
+        var versionedServers = new Mock<IVersionedGameServersApi>();
+        var servers = new Mock<IGameServersApi>();
+        _repository.Setup(r => r.GameServers).Returns(versionedServers.Object);
+        versionedServers.Setup(s => s.V1).Returns(servers.Object);
+        static GameServerDto Server(Guid id)
+        {
+            var dto = new GameServerDto();
+            typeof(GameServerDto).GetProperty(nameof(GameServerDto.GameServerId))!.SetValue(dto, id);
+            typeof(GameServerDto).GetProperty(nameof(GameServerDto.GameType))!.SetValue(dto, GameType.TeamSpeak3);
+            return dto;
+        }
+        servers.Setup(s => s.GetGameServers((GameType[]?)It.IsAny<IEnumerable<GameType>?>(), null, null, 0, 50, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResult<CollectionModel<GameServerDto>>(HttpStatusCode.OK,
+                new ApiResponse<CollectionModel<GameServerDto>>(new CollectionModel<GameServerDto>([Server(_serverId), Server(other)]))));
+        _lease.Setup(l => l.TryAcquireAsync(other, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _lease.Setup(l => l.RenewAsync(other, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _queries.Setup(q => q.ConnectAsync(It.Is<TeamSpeakQuerySettingsDocument>(s => s.Hostname == $"{_serverId}.invalid"), It.IsAny<CancellationToken>()))
+            .Returns(async (TeamSpeakQuerySettingsDocument _, CancellationToken ct) =>
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+                throw new InvalidOperationException();
+            });
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _voice.Setup(v => v.Observe(other, It.IsAny<VoiceObservationDto>(), It.IsAny<CancellationToken>()))
+            .Callback(() => published.TrySetResult())
+            .ReturnsAsync(new ApiResult<VoiceSnapshotDto>(HttpStatusCode.OK, new ApiResponse<VoiceSnapshotDto>(new VoiceSnapshotDto())));
+        using var collector = new VoiceCollector(_repository.Object, _queries.Object,
+            new VoiceObservationBuilder(new Mock<IVoiceCountryLookup>().Object, new()),
+            _lease.Object, new VoiceCollectorOptions { Enabled = true }, NullLogger<VoiceCollector>.Instance);
+        await collector.StartAsync(default);
+        try { await published.Task.WaitAsync(TimeSpan.FromSeconds(2)); }
+        finally { await collector.StopAsync(default); }
+        _lease.Verify(l => l.ReleaseAsync(_serverId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task SuccessfulRead_PublishesPartialUntilConnectionIdentityIsVerified()
     {
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>())).ReturnsAsync([]);
@@ -163,5 +221,80 @@ public class VoiceCollectorTests
             .ReturnsAsync(new ApiResult<VoiceSnapshotDto>(HttpStatusCode.ServiceUnavailable, null));
         await Assert.ThrowsAsync<HttpRequestException>(() => Collector().CollectServerAsync(_serverId, default));
         _lease.Verify(l => l.ReleaseAsync(_serverId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task EnrichmentDeadline_PublishesFreshFailureInsteadOfExpiredRoster()
+    {
+        var clock = new AdvancingTimeProvider();
+        _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TeamSpeakProtocol.Parse(["virtualserver_clientsonline=1 virtualserver_channelsonline=1", "error id=0"]));
+        _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Channels, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TeamSpeakProtocol.Parse(["cid=1 pid=0 channel_order=0 channel_name=Lobby", "error id=0"]));
+        _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(TeamSpeakProtocol.Parse([
+                "clid=1 cid=1 client_type=0 client_unique_identifier=uid client_nickname=User client_lastconnected=100 " +
+                "client_servergroups=6 client_channel_group_id=9 connection_client_ip=192.0.2.1", "error id=0"]));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var countries = new Mock<IVoiceCountryLookup>();
+        countries.Setup(c => c.LookupAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string _, CancellationToken ct) =>
+            {
+                started.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return (null, null);
+            });
+        var collector = new VoiceCollector(_repository.Object, _queries.Object,
+            new VoiceObservationBuilder(countries.Object, new()), _lease.Object, new(),
+            NullLogger<VoiceCollector>.Instance, clock);
+        var collection = collector.CollectServerAsync(_serverId, default);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await collection.WaitAsync(TimeSpan.FromSeconds(2));
+        _voice.Verify(v => v.Observe(_serverId, It.Is<VoiceObservationDto>(o =>
+            o.Status == VoiceObservationStatus.QueryFailed && o.Members.Count == 0 &&
+            o.ObservedUtc == clock.GetUtcNow().UtcDateTime), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private sealed class AdvancingTimeProvider : TimeProvider
+    {
+        private DateTimeOffset _now = DateTimeOffset.UtcNow;
+        private readonly List<TestTimer> _timers = [];
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new TestTimer(callback, state, _now + dueTime);
+            lock (_timers)
+            {
+                _timers.Add(timer);
+            }
+            return timer;
+        }
+
+        public void Advance(TimeSpan duration)
+        {
+            _now += duration;
+            TestTimer[] timers;
+            lock (_timers)
+            {
+                timers = _timers.ToArray();
+            }
+            foreach (var timer in timers.Where(t => t.Due <= _now && !t.Disposed))
+            {
+                timer.Fire();
+            }
+        }
+
+        private sealed class TestTimer(TimerCallback callback, object? state, DateTimeOffset due) : ITimer
+        {
+            public DateTimeOffset Due { get; } = due;
+            public bool Disposed { get; private set; }
+            public void Fire() => callback(state);
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+            public void Dispose() => Disposed = true;
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 }

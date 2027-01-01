@@ -63,9 +63,13 @@ public class RepositoryServerConfigProviderTests
     {
         var serverId = Guid.NewGuid();
         SetupApiSuccess([CreateGameServerDto(serverId, "Voice", RepositoryGameType.TeamSpeak3)]);
-        var servers = await CreateProvider().GetAgentEnabledServersAsync(default);
+        var provider = CreateProvider();
+        var servers = await provider.GetAgentEnabledServersAsync(default);
         Assert.Empty(servers);
         _mockConfigApi.Verify(api => api.GetConfigurations(serverId, It.IsAny<CancellationToken>()), Times.Never);
+        var intent = Assert.Single(provider.Inventory!.Servers);
+        Assert.False(intent.AgentEnabled);
+        Assert.False(intent.BanFileSyncEnabled);
     }
 
     [Fact]

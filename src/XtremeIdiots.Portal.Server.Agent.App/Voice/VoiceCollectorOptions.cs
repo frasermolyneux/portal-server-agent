@@ -10,9 +10,9 @@ public sealed class VoiceCollectorOptions
 
     public void Validate()
     {
-        if (PollIntervalSeconds is < 30 or > 3600 || CommandIntervalMilliseconds is < 500 or > 10000)
+        if (PollIntervalSeconds is < 30 or > 60 || CommandIntervalMilliseconds is < 500 or > 3000)
         {
-            throw new InvalidOperationException("Voice collector polling must be 30-3600 seconds and command pacing 500-10000 milliseconds.");
+            throw new InvalidOperationException("Voice collector polling must be 30-60 seconds and command pacing 500-3000 milliseconds to respect Repository's 120-second freshness window.");
         }
     }
 }

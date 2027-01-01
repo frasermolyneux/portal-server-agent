@@ -8,11 +8,13 @@ The Repository client, abstractions, testing client and settings contracts use
 the published 6.0.8 release.
 
 Collection is **disabled by default**. It does not depend on `AgentEnabled` and
-never starts a game-agent run loop for TeamSpeak. Its lease uses
+never starts a game-agent run loop or contributes game-health intent for TeamSpeak. Its lease uses
 `server-locks/voice/{server-guid}.lock`, separate from the game lease, with the
 existing managed-identity storage access. A lost lease cancels the query and
 prevents publication. Settings refresh on every polling cycle, and each
-connection is disposed after observation, cancellation or failure.
+connection is disposed after observation, cancellation or failure. Each discovered
+server has an independent start-to-start polling loop; a slow server does not delay
+other targets. Confirmed inventory removal cancels that server's loop.
 
 ## Read-only query path
 
@@ -53,7 +55,11 @@ IPs are sent only to the same managed-identity/API Management GeoLocation
 cache is reused, plus library-default client caching. Only country code/name
 are included in observations; IPs, credentials and raw responses are not logged
 by the collector or persisted in its lease. A failed country lookup is an explicit
-query failure, not successful enrichment.
+query failure, not successful enrichment. Querying plus enrichment has a total
+30-second deadline, with separate 10-second setup and 5-second publication budgets.
+Expiry publishes a fresh failure observation, never a restamped old roster.
+These bounds and the maximum 60-second per-server interval preserve headroom
+under Repository's 120-second observation/session freshness contract.
 
 ## Activation and portal-environments handoff
 
@@ -93,8 +99,8 @@ In portal-environments' existing environment-labelled App Configuration data:
 | --- | --- |
 | `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:Enabled` | `false` until activation acceptance |
 | `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:ConnectionIdentityVerified` | `false` until identity evidence on all targets |
-| `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:PollIntervalSeconds` | `60` (30-3600 supported; delay after a full cycle) |
-| `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:CommandIntervalMilliseconds` | `1000` (500-10000 supported) |
+| `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:PollIntervalSeconds` | `60` (30-60 supported, independent per-server start-to-start cadence) |
+| `XtremeIdiots.Portal.Server.Agent.App:VoiceCollector:CommandIntervalMilliseconds` | `1000` (500-3000 supported within the collection budget) |
 | `GeoLocationApi:BaseUrl` / `GeoLocationApi:ApplicationAudience` | Reuse the existing games GeoLocation route/audience |
 | `XtremeIdiots.Portal.Server.Agent.App:GeoLocationApi:ApiKey` | Agent consumer's Key Vault-backed API Management subscription reference, never plaintext |
 
