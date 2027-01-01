@@ -12,7 +12,7 @@ using XtremeIdiots.Portal.Server.Agent.App.Publishing;
 
 namespace XtremeIdiots.Portal.Server.Agent.App.Tests.Publishing;
 
-public class ServiceBusEventPublisherTests : IAsyncLifetime
+public class ServiceBusEventPublisherTests : IAsyncLifetime, IAsyncDisposable
 {
     private static readonly Guid ServerId = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
     private const string GameType = "CallOfDuty4";
@@ -21,6 +21,7 @@ public class ServiceBusEventPublisherTests : IAsyncLifetime
     private readonly Mock<ServiceBusClient> _clientMock;
     private readonly Mock<ServiceBusSender> _senderMock;
     private readonly ServiceBusEventPublisher _publisher;
+    private Task? _disposeTask;
 
     public ServiceBusEventPublisherTests()
     {
@@ -38,7 +39,13 @@ public class ServiceBusEventPublisherTests : IAsyncLifetime
 
     public Task InitializeAsync() => Task.CompletedTask;
 
-    public async Task DisposeAsync() => await _publisher.DisposeAsync();
+    public Task DisposeAsync() => ((IAsyncDisposable)this).DisposeAsync().AsTask();
+
+    ValueTask IAsyncDisposable.DisposeAsync()
+    {
+        GC.SuppressFinalize(this);
+        return new(_disposeTask ??= _publisher.DisposeAsync().AsTask());
+    }
 
     [Fact]
     public async Task PublishAsync_PlayerConnected_SendsToCorrectQueue()
@@ -710,10 +717,53 @@ public class ServiceBusEventPublisherTests : IAsyncLifetime
             new ChatMessageEvent { Timestamp = DateTime.UtcNow, PlayerGuid = "b", Username = "Q", SlotId = 1, Message = "hi", IsTeamChat = false },
             ServerId, GameType, 2);
 
-        await _publisher.DisposeAsync();
+        await DisposeAsync();
 
         sender1.Verify(s => s.DisposeAsync(), Times.Once);
         sender2.Verify(s => s.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_AwaitsCleanupAndDisposesOnlyOnce()
+    {
+        var tests = new ServiceBusEventPublisherTests();
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        tests._senderMock.Setup(s => s.DisposeAsync()).Returns(() => new ValueTask(completion.Task));
+        await tests._publisher.PublishAsync(
+            new PlayerConnectedEvent { Timestamp = DateTime.UtcNow, PlayerGuid = "a", Username = "P", SlotId = 0 },
+            ServerId, GameType, 1);
+
+        var teardown = ((IAsyncLifetime)tests).DisposeAsync();
+        var disposal = ((IAsyncDisposable)tests).DisposeAsync().AsTask();
+
+        Assert.False(teardown.IsCompleted);
+        Assert.False(disposal.IsCompleted);
+        tests._senderMock.Verify(s => s.DisposeAsync(), Times.Once);
+
+        completion.SetResult();
+        await Task.WhenAll(teardown, disposal);
+        await tests.DisposeAsync();
+        tests._senderMock.Verify(s => s.DisposeAsync(), Times.Once);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_PropagatesCleanupFailureWithoutRetrying()
+    {
+        var tests = new ServiceBusEventPublisherTests();
+        var failure = new InvalidOperationException("Cleanup failed");
+        tests._senderMock.Setup(s => s.DisposeAsync()).Returns(() => ValueTask.FromException(failure));
+        await tests._publisher.PublishAsync(
+            new PlayerConnectedEvent { Timestamp = DateTime.UtcNow, PlayerGuid = "a", Username = "P", SlotId = 0 },
+            ServerId, GameType, 1);
+
+        var teardownFailure = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => ((IAsyncLifetime)tests).DisposeAsync());
+        var disposalFailure = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => ((IAsyncDisposable)tests).DisposeAsync().AsTask());
+
+        Assert.Same(failure, teardownFailure);
+        Assert.Same(failure, disposalFailure);
+        tests._senderMock.Verify(s => s.DisposeAsync(), Times.Once);
     }
 
     /// <summary>
