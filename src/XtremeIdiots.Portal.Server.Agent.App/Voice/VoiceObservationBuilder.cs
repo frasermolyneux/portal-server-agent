@@ -181,7 +181,8 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
                         OptionalNumber(row, "channel_flag_semi_permanent") == 1 ? "SemiPermanent" : "Temporary",
                     MaxClients = OptionalInt(row, "channel_maxclients"),
                     NeededSubscribePower = OptionalInt(row, "channel_needed_subscribe_power"),
-                    Codec = OptionalInt(row, "channel_codec")
+                    Codec = OptionalInt(row, "channel_codec"),
+                    IconId = CustomIconId(row)
                 });
                 predecessor = id;
             }
@@ -192,6 +193,10 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
         }
         return result;
     }
+
+    // The id is an unsigned CRC32 that some servers report signed; 0 and 100-600 are client built-ins with no file.
+    private static long? CustomIconId(Dictionary<string, string> row) =>
+        OptionalNumber(row, "channel_icon_id") is long value && unchecked((uint)value) is > 600 and var id ? id : null;
 
     private static int? OptionalInt(Dictionary<string, string> row, string field) =>
         OptionalNumber(row, field) is long value ? checked((int)value) : null;

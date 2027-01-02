@@ -5,14 +5,15 @@ send `VoiceObservationDto` to Repository `client.Voice.V1.Observe`
 (`PUT v1/voice-servers/{id}/observations`). Repository owns identities, session
 boundaries and last-good snapshots; the agent is not a second session database.
 The Repository client, abstractions, testing client and settings contracts use
-the published 6.0.8 release.
+the published 6.0.10 release.
 
 Collection is **disabled by default**. It does not depend on `AgentEnabled` and
 never starts a game-agent run loop or contributes game-health intent for TeamSpeak. Its lease uses
 `server-locks/voice/{server-guid}.lock`, separate from the game lease, with the
 existing managed-identity storage access. A lost lease cancels the query and
 prevents publication. Settings refresh on every polling cycle, and each
-connection is disposed after observation, cancellation or failure. Each discovered
+connection is disposed after observation and any icon downloads, or on
+cancellation or failure. Each discovered
 server has an independent start-to-start polling loop; a slow server does not delay
 other targets. Confirmed inventory removal cancels that server's loop.
 
@@ -20,13 +21,26 @@ other targets. Confirmed inventory removal cancels that server's loop.
 
 Only these commands are sent over SSH ServerQuery, with strict SHA256 host-key
 verification: `use sid=N`, `serverinfo`,
-`channellist -topic -flags -voice -limits`,
-`clientlist -uid -groups -ip -times`. The client and server counts are read
-again before building the observation. No raw TCP, `serveradmin`, trust-on-first-use,
+`channellist -topic -flags -voice -limits -icon`,
+`clientlist -uid -groups -ip -times`, and `ftinitdownload` for channel icons only.
+The client and server counts are read again before building the observation.
+No raw TCP query, `serveradmin`, trust-on-first-use,
 notifications, channel subscriptions, permission edits, kicks or bans are used.
 The transport has bounded command timeouts and response sizes. Future administration
 should be a separate operation/credential boundary, not a change to this read-only
 collector or a global prohibition on TeamSpeak administration.
+
+### Channel icons
+
+Custom channel icon ids are published with each channel; built-in client icons
+(ids up to 600) have no server file and are omitted. After publishing, the agent
+downloads only the ids Repository returns in `MissingIconIds`: at most five per
+cycle, one at a time, within 10 seconds and 64 KiB each. Each file needs outbound
+TCP to the configured hostname on the port TeamSpeak returns (normally 30033);
+the transfer is unencrypted, so the bytes must match the icon id (CRC32) and be
+PNG, GIF or JPEG. A failed or rejected icon is retried after an hour and never
+affects the observation. No permissions beyond the existing query account are
+needed.
 
 Channel order is resolved as a sibling predecessor chain, not an ID sort.
 Invalid/cyclic hierarchies, command failures and missing required fields are

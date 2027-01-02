@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -14,6 +15,7 @@ internal enum VoiceQueryCommand { SelectServer, ServerInfo, Channels, Clients }
 internal interface ITeamSpeakQuery : IDisposable
 {
     Task<IReadOnlyList<Dictionary<string, string>>> ExecuteAsync(VoiceQueryCommand command, CancellationToken ct);
+    Task<byte[]> DownloadIconAsync(uint iconId, CancellationToken ct);
 }
 
 internal interface ITeamSpeakQueryFactory
@@ -34,7 +36,8 @@ internal sealed class TeamSpeakQueryFactory(VoiceCollectorOptions options) : ITe
         try
         {
             await client.ConnectAsync(ct);
-            return new TeamSpeakQuery(client, client.CreateShellStreamNoTerminal(4096), settings.VirtualServerId, options);
+            return new TeamSpeakQuery(client, client.CreateShellStreamNoTerminal(4096), settings.Hostname!,
+                settings.VirtualServerId, options);
         }
         catch
         {
@@ -44,20 +47,40 @@ internal sealed class TeamSpeakQueryFactory(VoiceCollectorOptions options) : ITe
     }
 }
 
-internal sealed class TeamSpeakQuery(SshClient client, ShellStream stream, int serverId, VoiceCollectorOptions options) : ITeamSpeakQuery
+internal sealed class TeamSpeakQuery(SshClient client, ShellStream stream, string host, int serverId,
+    VoiceCollectorOptions options) : ITeamSpeakQuery
 {
     private readonly Stopwatch _cadence = Stopwatch.StartNew();
+    private int _transferId;
 
-    public async Task<IReadOnlyList<Dictionary<string, string>>> ExecuteAsync(VoiceQueryCommand command, CancellationToken ct)
-    {
-        var text = command switch
+    public Task<IReadOnlyList<Dictionary<string, string>>> ExecuteAsync(VoiceQueryCommand command, CancellationToken ct) =>
+        SendAsync(command switch
         {
             VoiceQueryCommand.SelectServer => $"use sid={serverId.ToString(CultureInfo.InvariantCulture)}",
             VoiceQueryCommand.ServerInfo => "serverinfo",
-            VoiceQueryCommand.Channels => "channellist -topic -flags -voice -limits",
+            VoiceQueryCommand.Channels => "channellist -topic -flags -voice -limits -icon",
             VoiceQueryCommand.Clients => "clientlist -uid -groups -ip -times",
             _ => throw new ArgumentOutOfRangeException(nameof(command))
-        };
+        }, ct);
+
+    public async Task<byte[]> DownloadIconAsync(uint iconId, CancellationToken ct)
+    {
+        var rows = await SendAsync(string.Create(CultureInfo.InvariantCulture,
+            $@"ftinitdownload clientftfid={++_transferId} name=\/icon_{iconId} cid=0 cpw= seekpos=0 proto=1"), ct);
+        var (key, port, size) = TeamSpeakProtocol.ParseTransfer(rows);
+
+        // The configured host is used; any address the server suggests is ignored.
+        using var transfer = new TcpClient();
+        await transfer.ConnectAsync(host, port, ct);
+        var network = transfer.GetStream();
+        await network.WriteAsync(Encoding.ASCII.GetBytes(key), ct);
+        var content = new byte[size];
+        await network.ReadExactlyAsync(content, ct);
+        return content;
+    }
+
+    private async Task<IReadOnlyList<Dictionary<string, string>>> SendAsync(string text, CancellationToken ct)
+    {
         var pause = TimeSpan.FromMilliseconds(options.CommandIntervalMilliseconds) - _cadence.Elapsed;
         if (pause > TimeSpan.Zero)
         {
@@ -142,6 +165,21 @@ internal static class TeamSpeakProtocol
             rows.AddRange(line.Split('|').Select(ParseRow));
         }
         throw new InvalidDataException("TeamSpeak response lacks a status.");
+    }
+
+    public static (string Key, int Port, int Size) ParseTransfer(IReadOnlyList<Dictionary<string, string>> rows)
+    {
+        if (rows.Count != 1 ||
+            !rows[0].TryGetValue("ftkey", out var key) || key.Length is 0 or > 128 ||
+            !int.TryParse(rows[0].GetValueOrDefault("port"), NumberStyles.None, CultureInfo.InvariantCulture, out var port) ||
+            port is <= 0 or > 65535 ||
+            !int.TryParse(rows[0].GetValueOrDefault("size"), NumberStyles.None, CultureInfo.InvariantCulture, out var size) ||
+            size is <= 0 or > VoiceIconSync.MaxBytes)
+        {
+            throw new InvalidDataException("TeamSpeak refused the icon transfer or it exceeds the size limit.");
+        }
+
+        return (key, port, size);
     }
 
     private static string SafeCode(string? value) =>
