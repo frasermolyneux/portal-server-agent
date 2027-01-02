@@ -14,7 +14,8 @@ internal interface IVoiceCountryLookup
 
 internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, VoiceCollectorOptions options)
 {
-    public async Task<VoiceObservationDto> CollectAsync(ITeamSpeakQuery query, CancellationToken ct, Action<string>? onStep = null)
+    public async Task<VoiceObservationDto> CollectAsync(ITeamSpeakQuery query, CancellationToken ct,
+        Action<string>? onStep = null, Action<string>? onIncomplete = null)
     {
         Task<IReadOnlyList<Dictionary<string, string>>> ExecuteAsync(VoiceQueryCommand command)
         {
@@ -29,9 +30,23 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
         var confirmedClients = await ExecuteAsync(VoiceQueryCommand.Clients);
         var after = await ExecuteAsync(VoiceQueryCommand.ServerInfo);
         var observedUtc = DateTime.UtcNow;
-        var complete = options.ConnectionIdentityVerified &&
-            Reconciles(before, channels.Count, clients.Count) && Reconciles(after, channels.Count, confirmedClients.Count) &&
-            SameClients(clients, confirmedClients);
+        // Only fixed names are collected, so they are safe to log.
+        var incomplete = new SortedSet<string>(StringComparer.Ordinal);
+        void Require(bool met, string reason)
+        {
+            if (!met)
+            {
+                incomplete.Add(reason);
+            }
+        }
+
+        // Query clients are never published, and TeamSpeak's total lags while they connect and disconnect.
+        var voiceClients = VoiceClients(clients);
+        var confirmedVoiceClients = VoiceClients(confirmedClients);
+        Require(options.ConnectionIdentityVerified, "IdentityUnverified");
+        Require(Reconciles(before, channels.Count, voiceClients.Count), "CountMismatchBefore");
+        Require(Reconciles(after, channels.Count, confirmedVoiceClients.Count), "CountMismatchAfter");
+        Require(SameClients(voiceClients, confirmedVoiceClients), "ClientsChanged");
 
         onStep?.Invoke("BuildChannels");
         var channelDtos = BuildChannels(channels);
@@ -70,7 +85,7 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
             }
 
             // Any connection without a timestamp leaves the oldest one unknown, even if it is not published.
-            complete &= connected is > 0;
+            Require(connected is > 0, "MissingConnectionTime");
             if (!primaryClientIds.Contains(id))
             {
                 continue;
@@ -78,7 +93,7 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
 
             var ip = row.GetValueOrDefault("connection_client_ip");
             var validIp = IPAddress.TryParse(ip, out _);
-            complete &= validIp;
+            Require(validIp, "MissingClientAddress");
             var country = validIp ? await countries.LookupAsync(ip!, ct) : default;
             // This contains no IP and is deterministic across collector restarts/lease handovers.
             var key = connected is > 0
@@ -102,17 +117,26 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
                 ChannelGroupId = OptionalNumber(row, "client_channel_group_id")
             });
         }
+        if (incomplete.Count > 0)
+        {
+            onIncomplete?.Invoke(string.Join(", ", incomplete));
+        }
         return new VoiceObservationDto
         {
             ObservedUtc = observedUtc,
-            Status = complete ? VoiceObservationStatus.Complete : VoiceObservationStatus.Partial,
+            Status = incomplete.Count == 0 ? VoiceObservationStatus.Complete : VoiceObservationStatus.Partial,
             Channels = channelDtos,
             Members = members
         };
     }
 
-    private static bool Reconciles(IReadOnlyList<Dictionary<string, string>> info, int channels, int clients) =>
-        info.Count == 1 && OptionalNumber(info[0], "virtualserver_clientsonline") == clients &&
+    private static List<Dictionary<string, string>> VoiceClients(IReadOnlyList<Dictionary<string, string>> clients) =>
+        clients.Where(row => row.GetValueOrDefault("client_type") != "1").ToList();
+
+    private static bool Reconciles(IReadOnlyList<Dictionary<string, string>> info, int channels, int voiceClients) =>
+        info.Count == 1 &&
+        OptionalNumber(info[0], "virtualserver_clientsonline") -
+        OptionalNumber(info[0], "virtualserver_queryclientsonline") == voiceClients &&
         OptionalNumber(info[0], "virtualserver_channelsonline") == channels;
 
     private static bool SameClients(IReadOnlyList<Dictionary<string, string>> first, IReadOnlyList<Dictionary<string, string>> second)

@@ -186,7 +186,7 @@ public class VoiceCollectorTests : IDisposable
     {
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(TeamSpeakProtocol.Parse(["virtualserver_clientsonline=1 virtualserver_channelsonline=1", "error id=0"]));
+            .ReturnsAsync(TeamSpeakProtocol.Parse(["virtualserver_clientsonline=1 virtualserver_queryclientsonline=1 virtualserver_channelsonline=1", "error id=0"]));
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Channels, It.IsAny<CancellationToken>()))
             .ReturnsAsync(TeamSpeakProtocol.Parse(["cid=1 pid=0 channel_order=0 channel_name=Lobby", "error id=0"]));
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))

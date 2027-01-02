@@ -46,8 +46,7 @@ Channel order is resolved as a sibling predecessor chain, not an ID sort.
 Invalid/cyclic hierarchies, command failures and missing required fields are
 failures, not empty complete snapshots. ServerQuery sends empty values as bare
 keys. When one identity holds several connections, only the oldest is published.
-Query clients count towards visibility reconciliation but are not published as
-voice members. A failure log names the failing step; exception text is included
+Query clients are not published as voice members and do not affect completeness. A failure log names the failing step; exception text is included
 only for the collector's own data-free validation messages.
 
 The connection key hashes UID, `clid` and `client_lastconnected`, never an IP.
@@ -60,11 +59,15 @@ different key on reconnect (including recyclable `clid` and rapid reconnects)
 on every configured target. If the second-resolution timestamp cannot distinguish
 connections, retain Partial and revise the identity source; do not accept a collision.
 
-Complete also requires server-reported channel/client counts to match both
-reads, unchanged client identity/channel/group data between reads, valid channel
-references, positive connection timestamps, and IP visibility for every voice
-member. Counts include query clients. Reads are not atomic; changed membership is
-Partial. Query failures publish QueryFailed/Unreachable with no fabricated members.
+Complete also requires server-reported channel and voice-client counts to match
+both reads, unchanged voice-client identity/channel/group data between reads,
+valid channel references, positive connection timestamps, and IP visibility for
+every voice member. The voice count is `virtualserver_clientsonline` minus
+`virtualserver_queryclientsonline`: the total on its own can lag the client list
+while ServerQuery bots (or the collector's own login) connect and disconnect.
+Reads are not atomic; changed voice membership is Partial, and an
+`observation incomplete` log names the failed checks.
+Query failures publish QueryFailed/Unreachable with no fabricated members.
 Partial/failure observations do not close sessions in Repository.
 
 IPs are sent only to the same managed-identity/API Management GeoLocation

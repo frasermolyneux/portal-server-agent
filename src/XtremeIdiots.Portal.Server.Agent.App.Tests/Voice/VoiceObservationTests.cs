@@ -20,7 +20,7 @@ public class VoiceObservationTests
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([Row("virtualserver_clientsonline=2 virtualserver_channelsonline=1")]);
+            .ReturnsAsync([Row("virtualserver_clientsonline=2 virtualserver_queryclientsonline=1 virtualserver_channelsonline=1")]);
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Channels, It.IsAny<CancellationToken>()))
             .ReturnsAsync([Row("cid=1 pid=0 channel_order=0 channel_name=Lobby channel_flag_password=1")]);
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
@@ -70,8 +70,21 @@ public class VoiceObservationTests
     {
         var query = Query(Client());
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([Row("virtualserver_clientsonline=3 virtualserver_channelsonline=1")]);
-        Assert.Equal(VoiceObservationStatus.Partial, (await Builder().CollectAsync(query.Object, default)).Status);
+            .ReturnsAsync([Row("virtualserver_clientsonline=3 virtualserver_queryclientsonline=1 virtualserver_channelsonline=1")]);
+        var reasons = new List<string>();
+        var observation = await Builder().CollectAsync(query.Object, default, onIncomplete: reasons.Add);
+        Assert.Equal(VoiceObservationStatus.Partial, observation.Status);
+        Assert.Equal("CountMismatchAfter, CountMismatchBefore", Assert.Single(reasons));
+    }
+
+    [Fact]
+    public async Task QueryClientChurnAndLaggingTotal_IsStillComplete()
+    {
+        var query = Query(Client());
+        query.SetupSequence(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([Client(), Row("clid=3 cid=1 client_type=1"), Row("clid=4 cid=1 client_type=1")])
+            .ReturnsAsync([Client()]);
+        Assert.Equal(VoiceObservationStatus.Complete, (await Builder().CollectAsync(query.Object, default)).Status);
     }
 
     [Fact]
@@ -146,7 +159,7 @@ public class VoiceObservationTests
             .ReturnsAsync(TeamSpeakProtocol.Parse(["TS3", "", "Welcome to the TeamSpeak 3 ServerQuery interface.", "", "error id=0 msg=ok"]));
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Response("virtualserver_name=Example\\sServer virtualserver_hostmessage virtualserver_machine_id " +
-                "virtualserver_clientsonline=2 virtualserver_channelsonline=2"));
+                "virtualserver_clientsonline=2 virtualserver_queryclientsonline=1 virtualserver_channelsonline=2"));
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Channels, It.IsAny<CancellationToken>()))
             .ReturnsAsync(Response("cid=1 pid=0 channel_order=0 channel_name=Lobby channel_topic channel_flag_default=1" +
                 "|cid=2 pid=0 channel_order=1 channel_name=[spacer0]--- channel_topic channel_flag_default=0"));
@@ -168,7 +181,9 @@ public class VoiceObservationTests
         newer["clid"] = "1";
         var query = Query(Client());
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([newer, Client()]);
+            .ReturnsAsync([newer, Client(), Row("clid=3 cid=1 client_type=1")]);
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([Row("virtualserver_clientsonline=3 virtualserver_queryclientsonline=1 virtualserver_channelsonline=1")]);
 
         var observation = await Builder().CollectAsync(query.Object, default);
 
@@ -187,7 +202,9 @@ public class VoiceObservationTests
         untimed["client_lastconnected"] = connected;
         var query = Query(Client());
         query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([untimed, Client()]);
+            .ReturnsAsync([untimed, Client(), Row("clid=3 cid=1 client_type=1")]);
+        query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([Row("virtualserver_clientsonline=3 virtualserver_queryclientsonline=1 virtualserver_channelsonline=1")]);
 
         var observation = await Builder().CollectAsync(query.Object, default);
 
