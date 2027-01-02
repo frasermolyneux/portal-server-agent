@@ -18,9 +18,14 @@ internal sealed class VoiceIconSync(ILogger logger, TimeProvider time)
         IEnumerable<long> missingIconIds, CancellationToken ct)
     {
         var now = time.GetUtcNow();
+        // Purge so that icons which are replaced, or belong to removed servers, do not accumulate.
+        foreach (var expired in _retryAfter.Where(entry => entry.Value <= now))
+        {
+            _retryAfter.TryRemove(expired);
+        }
+
         var pending = missingIconIds
-            .Where(id => id is > 0 and <= uint.MaxValue &&
-                (!_retryAfter.TryGetValue((serverId, id), out var retry) || retry <= now))
+            .Where(id => id is > 0 and <= uint.MaxValue && !_retryAfter.ContainsKey((serverId, id)))
             .Distinct().Take(MaxPerCycle).ToArray();
         if (pending.Length == 0)
         {

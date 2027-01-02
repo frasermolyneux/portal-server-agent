@@ -182,8 +182,7 @@ public class VoiceCollectorTests : IDisposable
         _lease.Verify(l => l.ReleaseAsync(_serverId, It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    [Fact]
-    public async Task SuccessfulRead_PublishesPartialUntilConnectionIdentityIsVerified()
+    private void SetupSuccessfulRead()
     {
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.SelectServer, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
@@ -192,6 +191,12 @@ public class VoiceCollectorTests : IDisposable
             .ReturnsAsync(TeamSpeakProtocol.Parse(["cid=1 pid=0 channel_order=0 channel_name=Lobby", "error id=0"]));
         _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.Clients, It.IsAny<CancellationToken>()))
             .ReturnsAsync(TeamSpeakProtocol.Parse(["clid=1 cid=1 client_type=1", "error id=0"]));
+    }
+
+    [Fact]
+    public async Task SuccessfulRead_PublishesPartialUntilConnectionIdentityIsVerified()
+    {
+        SetupSuccessfulRead();
         await Collector().CollectServerAsync(_serverId, default);
         _voice.Verify(v => v.Observe(_serverId, It.Is<VoiceObservationDto>(o =>
             o.Status == VoiceObservationStatus.Partial && o.Channels.Count == 1), It.IsAny<CancellationToken>()), Times.Once);
@@ -205,7 +210,7 @@ public class VoiceCollectorTests : IDisposable
         byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
         long good = VoiceIconSync.Crc32(png);
         const long bad = 1000;
-        _query.Setup(q => q.ExecuteAsync(It.IsAny<VoiceQueryCommand>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        SetupSuccessfulRead();
         _query.Setup(q => q.DownloadIconAsync(It.IsAny<uint>(), It.IsAny<CancellationToken>())).ReturnsAsync(png);
         _voice.Setup(v => v.Observe(_serverId, It.IsAny<VoiceObservationDto>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ApiResult<VoiceSnapshotDto>(HttpStatusCode.OK,
@@ -221,6 +226,13 @@ public class VoiceCollectorTests : IDisposable
             It.Is<VoiceIconDto>(i => i.ContentType == "image/png" && i.Content == png), It.IsAny<CancellationToken>()), Times.Exactly(2));
         _voice.Verify(v => v.PutIcon(_serverId, bad, It.IsAny<VoiceIconDto>(), It.IsAny<CancellationToken>()), Times.Never);
         _query.Verify(q => q.DownloadIconAsync((uint)bad, It.IsAny<CancellationToken>()), Times.Once);
+
+        // A failed collection may have left the session unusable, so nothing is attempted or backed off.
+        _query.Invocations.Clear();
+        _query.Setup(q => q.ExecuteAsync(VoiceQueryCommand.ServerInfo, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new TimeoutException());
+        await collector.CollectServerAsync(_serverId, default);
+        _query.Verify(q => q.DownloadIconAsync(It.IsAny<uint>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]

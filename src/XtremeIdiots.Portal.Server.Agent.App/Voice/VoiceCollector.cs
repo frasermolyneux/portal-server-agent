@@ -221,10 +221,11 @@ internal sealed class VoiceCollector(
 
             logger.LogInformation("Voice observation published for {ServerId}: {Status}, {Channels} channels, {Members} members.",
                 serverId, observation.Status, observation.Channels.Count, observation.Members.Count);
-            // An older Repository does not ask for icons, so nothing is downloaded.
-            if (query is not null && published.Result?.Data?.MissingIconIds is { } missing)
+            // A failed collection may have left the session unusable. An older Repository does not ask for icons.
+            if (observation.Status is VoiceObservationStatus.Complete or VoiceObservationStatus.Partial &&
+                published.Result?.Data?.MissingIconIds is { } missing)
             {
-                await _icons.SyncAsync(serverId, query, repository, missing, owned.Token);
+                await _icons.SyncAsync(serverId, query!, repository, missing, owned.Token);
             }
         }
         finally
