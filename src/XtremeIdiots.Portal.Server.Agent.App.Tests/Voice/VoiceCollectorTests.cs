@@ -200,6 +200,36 @@ public class VoiceCollectorTests : IDisposable
     }
 
     [Fact]
+    public async Task MissingIcons_AreDownloadedVerifiedAndStored_RejectedOnesAreNotRetried()
+    {
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        long good = VoiceIconSync.Crc32(png);
+        const long bad = 1000;
+        _query.Setup(q => q.ExecuteAsync(It.IsAny<VoiceQueryCommand>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _query.Setup(q => q.DownloadIconAsync(It.IsAny<uint>(), It.IsAny<CancellationToken>())).ReturnsAsync(png);
+        _voice.Setup(v => v.Observe(_serverId, It.IsAny<VoiceObservationDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResult<VoiceSnapshotDto>(HttpStatusCode.OK,
+                new ApiResponse<VoiceSnapshotDto>(new VoiceSnapshotDto { MissingIconIds = [bad, good] })));
+        _voice.Setup(v => v.PutIcon(_serverId, good, It.IsAny<VoiceIconDto>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResult(HttpStatusCode.OK, new ApiResponse()));
+        var collector = Collector();
+
+        await collector.CollectServerAsync(_serverId, default);
+        await collector.CollectServerAsync(_serverId, default);
+
+        _voice.Verify(v => v.PutIcon(_serverId, good,
+            It.Is<VoiceIconDto>(i => i.ContentType == "image/png" && i.Content == png), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        _voice.Verify(v => v.PutIcon(_serverId, bad, It.IsAny<VoiceIconDto>(), It.IsAny<CancellationToken>()), Times.Never);
+        _query.Verify(q => q.DownloadIconAsync((uint)bad, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("ftkey=abc port=30033 size=65537")]
+    [InlineData("clientftfid=1 status=2051 msg=file\\snot\\sfound size=0")]
+    public void IconTransfer_RejectsRefusedOrOversizedReplies(string reply) =>
+        Assert.Throws<InvalidDataException>(() => TeamSpeakProtocol.ParseTransfer(TeamSpeakProtocol.Parse([reply, "error id=0"])));
+
+    [Fact]
     public async Task InvalidData_LogsTheFailingStepAndReason()
     {
         _query.Setup(q => q.ExecuteAsync(It.IsAny<VoiceQueryCommand>(), It.IsAny<CancellationToken>()))

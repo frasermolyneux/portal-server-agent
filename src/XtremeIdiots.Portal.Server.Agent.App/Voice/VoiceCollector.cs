@@ -24,6 +24,7 @@ internal sealed class VoiceCollector(
 {
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     private readonly Dictionary<Guid, (CancellationTokenSource Cancellation, Task Task)> _workers = [];
+    private readonly VoiceIconSync _icons = new(logger, timeProvider ?? TimeProvider.System);
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -179,6 +180,7 @@ internal sealed class VoiceCollector(
 
         using var owned = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var renewal = RenewAsync(serverId, owned);
+        ITeamSpeakQuery? query = null;
         try
         {
             VoiceObservationDto observation;
@@ -187,7 +189,7 @@ internal sealed class VoiceCollector(
             {
                 using var collectionTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), _time);
                 using var collection = CancellationTokenSource.CreateLinkedTokenSource(owned.Token, collectionTimeout.Token);
-                using var query = await queries.ConnectAsync(settings, collection.Token);
+                query = await queries.ConnectAsync(settings, collection.Token);
                 observation = await observations.CollectAsync(query, collection.Token, current => step = current);
                 collection.Token.ThrowIfCancellationRequested();
             }
@@ -219,6 +221,11 @@ internal sealed class VoiceCollector(
 
             logger.LogInformation("Voice observation published for {ServerId}: {Status}, {Channels} channels, {Members} members.",
                 serverId, observation.Status, observation.Channels.Count, observation.Members.Count);
+            // An older Repository does not ask for icons, so nothing is downloaded.
+            if (query is not null && published.Result?.Data?.MissingIconIds is { } missing)
+            {
+                await _icons.SyncAsync(serverId, query, repository, missing, owned.Token);
+            }
         }
         finally
         {
@@ -226,8 +233,15 @@ internal sealed class VoiceCollector(
             try { await renewal; }
             finally
             {
-                using var release = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await serverLock.ReleaseAsync(serverId, release.Token);
+                try
+                {
+                    using var release = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await serverLock.ReleaseAsync(serverId, release.Token);
+                }
+                finally
+                {
+                    query?.Dispose();
+                }
             }
         }
     }
