@@ -32,21 +32,21 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
         var observedUtc = DateTime.UtcNow;
         // Only fixed names are collected, so they are safe to log.
         var incomplete = new SortedSet<string>(StringComparer.Ordinal);
-        void Require(bool met, string reason)
+        static void Require(SortedSet<string> unmet, bool met, string reason)
         {
             if (!met)
             {
-                incomplete.Add(reason);
+                unmet.Add(reason);
             }
         }
 
         // Query clients are never published, and TeamSpeak's total lags while they connect and disconnect.
         var voiceClients = VoiceClients(clients);
         var confirmedVoiceClients = VoiceClients(confirmedClients);
-        Require(options.ConnectionIdentityVerified, "IdentityUnverified");
-        Require(Reconciles(before, channels.Count, voiceClients.Count), "CountMismatchBefore");
-        Require(Reconciles(after, channels.Count, confirmedVoiceClients.Count), "CountMismatchAfter");
-        Require(SameClients(voiceClients, confirmedVoiceClients), "ClientsChanged");
+        Require(incomplete, options.ConnectionIdentityVerified, "IdentityUnverified");
+        Require(incomplete, Reconciles(before, channels.Count, voiceClients.Count), "CountMismatchBefore");
+        Require(incomplete, Reconciles(after, channels.Count, confirmedVoiceClients.Count), "CountMismatchAfter");
+        Require(incomplete, SameClients(voiceClients, confirmedVoiceClients), "ClientsChanged");
 
         onStep?.Invoke("BuildChannels");
         var channelDtos = BuildChannels(channels);
@@ -85,7 +85,7 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
             }
 
             // Any connection without a timestamp leaves the oldest one unknown, even if it is not published.
-            Require(connected is > 0, "MissingConnectionTime");
+            Require(incomplete, connected is > 0, "MissingConnectionTime");
             if (!primaryClientIds.Contains(id))
             {
                 continue;
@@ -93,7 +93,7 @@ internal sealed class VoiceObservationBuilder(IVoiceCountryLookup countries, Voi
 
             var ip = row.GetValueOrDefault("connection_client_ip");
             var validIp = IPAddress.TryParse(ip, out _);
-            Require(validIp, "MissingClientAddress");
+            Require(incomplete, validIp, "MissingClientAddress");
             var country = validIp ? await countries.LookupAsync(ip!, ct) : default;
             // This contains no IP and is deterministic across collector restarts/lease handovers.
             var key = connected is > 0
