@@ -114,6 +114,16 @@ public class VoiceObservationTests
         Assert.Throws<InvalidDataException>(() => VoiceObservationBuilder.BuildChannels([Row(channel)]));
     }
 
+    [Theory]
+    [InlineData("0", null)]
+    [InlineData("100", null)]
+    [InlineData("600", null)]
+    [InlineData("3499321903", 3499321903L)]
+    [InlineData("-795645393", 3499321903L)]
+    public void Channels_ReportOnlyCustomIconsAsUnsignedIds(string icon, long? expected) =>
+        Assert.Equal(expected, Assert.Single(VoiceObservationBuilder.BuildChannels([
+            Row($"cid=1 pid=0 channel_order=0 channel_name=Lobby channel_icon_id={icon}")])).IconId);
+
     [Fact]
     public void Protocol_UnescapesValuesAndRejectsCommandErrorsWithoutLeakingResponse()
     {
