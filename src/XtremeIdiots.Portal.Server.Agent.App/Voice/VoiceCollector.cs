@@ -190,7 +190,8 @@ internal sealed class VoiceCollector(
                 using var collectionTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), _time);
                 using var collection = CancellationTokenSource.CreateLinkedTokenSource(owned.Token, collectionTimeout.Token);
                 query = await queries.ConnectAsync(settings, collection.Token);
-                observation = await observations.CollectAsync(query, collection.Token, current => step = current);
+                observation = await observations.CollectAsync(query, collection.Token, current => step = current,
+                    reasons => logger.LogInformation("Voice observation incomplete for {ServerId}: {Reasons}.", serverId, reasons));
                 collection.Token.ThrowIfCancellationRequested();
             }
             catch (Exception ex) when (!owned.IsCancellationRequested)
